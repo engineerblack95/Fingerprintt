@@ -1,5 +1,5 @@
 /*
- * BioGate ESP32 firmware (ESP32_Firmware.ino)
+ * Smart Entry System ESP32 firmware (ESP32_Firmware.ino)
  * ---------------------------------------------------------------------------
  * Hardware:
  *   - ESP32 dev board
@@ -10,7 +10,7 @@
  *   - Enrollment button on GPIO 4 (INPUT_PULLUP, button to GND)
  *
  * Behaviour:
- *   - Idle LCD: "BioGate Ready"
+ *   - Idle LCD: "Smart Entry System Ready"
  *   - Button press: find the next free AS608 slot (1-127), run the two-step
  *     enrollment, store locally, then POST status "ENROLLED" to Django.
  *   - Normal scan: local match -> POST "MEMBER"; no match -> POST "UNKNOWN".
@@ -75,7 +75,7 @@ void setup() {
 
   lcd.init();
   lcd.backlight();
-  showMessage("BioGate boot", "Starting...");
+  showMessage("Smart Entry System boot", "Starting...");
 
   connectWiFi();
 
@@ -449,7 +449,7 @@ void waitForFingerRemoved(unsigned long timeoutMs) {
 
 void showIdleScreen() {
   lcd.clear();
-  lcdLine(0, "BioGate Ready");
+  lcdLine(0, "Smart Entry System");
   lcdLine(1, wifiReady ? "Place finger" : "WiFi offline");
 }
 
