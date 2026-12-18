@@ -14,6 +14,8 @@ class DeviceCommandSerializer(serializers.ModelSerializer):
     status = serializers.SerializerMethodField()
     status_display = serializers.SerializerMethodField()
     command_display = serializers.SerializerMethodField()
+    member_id = serializers.IntegerField(read_only=True)
+    member_name = serializers.SerializerMethodField()
 
     class Meta:
         model = DeviceCommand
@@ -24,6 +26,8 @@ class DeviceCommandSerializer(serializers.ModelSerializer):
             "status",
             "status_display",
             "hardware_slot",
+            "member_id",
+            "member_name",
             "detail",
             "created_at",
             "delivered_at",
@@ -42,6 +46,9 @@ class DeviceCommandSerializer(serializers.ModelSerializer):
 
     def get_command_display(self, obj: DeviceCommand) -> str:
         return obj.get_command_display()
+
+    def get_member_name(self, obj: DeviceCommand) -> str:
+        return obj.member.full_name if obj.member_id else ""
 
 
 class DeviceSerializer(serializers.ModelSerializer):
@@ -117,6 +124,9 @@ class DeviceEventSerializer(serializers.Serializer):
     device_id = serializers.CharField(max_length=100)
     status = serializers.ChoiceField(choices=EntryLog.Status.choices)
     member_id = serializers.IntegerField(required=False, allow_null=True)
+    hardware_slot = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1, max_value=127
+    )
     timestamp = serializers.DateTimeField(required=False, allow_null=True)
     synced_from_device = serializers.BooleanField(required=False, default=False)
 
@@ -124,6 +134,7 @@ class DeviceEventSerializer(serializers.Serializer):
         now = timezone.now()
         status = attrs["status"]
         member_id = attrs.get("member_id")
+        hardware_slot = attrs.get("hardware_slot")
 
         if status == EntryLog.Status.UNKNOWN:
             # Older firmware omitted member_id; newer firmware sends 0.
@@ -132,44 +143,62 @@ class DeviceEventSerializer(serializers.Serializer):
                     {"member_id": "member_id must be null or 0 when status is UNKNOWN."}
                 )
             member = None
-            hardware_slot = None
         elif status == EntryLog.Status.ENROLLED:
             # Hardware enrollment reports the AS608 sensor slot (1-127), not a
             # Django Member primary key. It never links to a Member row.
-            if member_id is None:
+            slot = hardware_slot if hardware_slot is not None else member_id
+            if slot is None:
                 raise serializers.ValidationError(
-                    {"member_id": "member_id (sensor slot) is required for ENROLLED events."}
+                    {"hardware_slot": "hardware_slot (1-127) is required for ENROLLED events."}
                 )
-            if not 1 <= member_id <= 127:
+            if not 1 <= slot <= 127:
                 raise serializers.ValidationError(
-                    {"member_id": "member_id must be an AS608 slot between 1 and 127."}
+                    {"hardware_slot": "hardware_slot must be an AS608 slot between 1 and 127."}
                 )
             member = None
-            hardware_slot = member_id
+            hardware_slot = slot
+            member_id = None
         else:
-            if member_id is None:
-                raise serializers.ValidationError(
-                    {"member_id": "member_id is required for MEMBER and VISITOR events."}
-                )
-            member = Member.objects.filter(pk=member_id).first()
+            # The firmware only knows the matched AS608 slot. Prefer the
+            # explicit slot assignment; older API clients send the Django Member
+            # pk directly, and older installations kept slot == Member pk.
+            member = (
+                Member.objects.filter(hardware_slot=hardware_slot).first()
+                if hardware_slot is not None
+                else None
+            )
+            if member is None and member_id not in (None, 0):
+                member = Member.objects.filter(pk=member_id).first()
+            if member is None and hardware_slot is not None:
+                member = Member.objects.filter(pk=hardware_slot).first()
+
             if member is None:
-                raise serializers.ValidationError(
-                    {"member_id": f"No member with id {member_id} exists."}
-                )
-            if not member.is_active:
-                raise serializers.ValidationError(
-                    {"member_id": "This member is deactivated and cannot enter."}
-                )
-            if member.role != status:
-                raise serializers.ValidationError(
-                    {
-                        "status": (
-                            f"Member #{member.id} is registered as {member.role}; "
-                            f"the event status must be {member.role}."
-                        )
-                    }
-                )
-            hardware_slot = None
+                # A local sensor match without a dashboard person is an
+                # unregistered finger, not a Member/Visitor access event.
+                status = EntryLog.Status.UNKNOWN
+                attrs["status"] = status
+                member_id = None
+            else:
+                if not member.is_active:
+                    raise serializers.ValidationError(
+                        {"member_id": "This member is deactivated and cannot enter."}
+                    )
+                if hardware_slot is None:
+                    hardware_slot = member.hardware_slot
+                if hardware_slot is not None:
+                    # The device sends a generic MEMBER result after a local
+                    # match. Resolve the actual role from the assigned person.
+                    status = member.role
+                    attrs["status"] = status
+                elif member.role != status:
+                    raise serializers.ValidationError(
+                        {
+                            "status": (
+                                f"Member #{member.id} is registered as {member.role}; "
+                                f"the event status must be {member.role}."
+                            )
+                        }
+                    )
 
         device = Device.objects.filter(device_id=attrs["device_id"]).first()
         if device is None:

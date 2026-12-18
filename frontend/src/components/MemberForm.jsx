@@ -12,6 +12,7 @@ const EMPTY_FORM = {
   phone_number: '',
   email: '',
   role: 'MEMBER',
+  hardware_slot: '',
   is_active: true,
 };
 
@@ -42,6 +43,7 @@ export function MemberForm({ open, member, onClose, onSaved }) {
             phone_number: member.phone_number || '',
             email: member.email || '',
             role: member.role || 'MEMBER',
+            hardware_slot: member.hardware_slot ?? '',
             is_active: Boolean(member.is_active),
           }
         : EMPTY_FORM,
@@ -97,6 +99,12 @@ export function MemberForm({ open, member, onClose, onSaved }) {
       next.phone_number = 'Enter a valid phone number.';
     }
     if (!isEdit && !file) next.photo = 'A profile photo is required.';
+    if (form.hardware_slot !== '') {
+      const slot = Number(form.hardware_slot);
+      if (!Number.isInteger(slot) || slot < 1 || slot > 127) {
+        next.hardware_slot = 'Use a sensor slot between 1 and 127.';
+      }
+    }
     return next;
   };
 
@@ -115,6 +123,10 @@ export function MemberForm({ open, member, onClose, onSaved }) {
     payload.append('phone_number', form.phone_number.trim());
     payload.append('email', form.email.trim());
     payload.append('role', form.role);
+    payload.append(
+      'hardware_slot',
+      form.hardware_slot === '' ? '' : String(Number(form.hardware_slot)),
+    );
     payload.append('is_active', String(form.is_active));
     if (file) payload.append('photo', file);
 
@@ -261,6 +273,27 @@ export function MemberForm({ open, member, onClose, onSaved }) {
               <option value="VISITOR">Registered visitor — pre-enrolled</option>
             </select>
             {errors.role ? <span className="field-error">{firstError(errors.role)}</span> : null}
+          </label>
+
+          <label className="field">
+            <span className="field-label">Fingerprint sensor slot</span>
+            <input
+              className={`input ${errors.hardware_slot ? 'input-error' : ''}`}
+              name="hardware_slot"
+              type="number"
+              min="1"
+              max="127"
+              value={form.hardware_slot}
+              onChange={handleChange}
+              placeholder="e.g. 7"
+            />
+            <span className="field-hint">
+              Optional. Link this person to the AS608 slot holding their finger so the
+              terminal can show the correct role.
+            </span>
+            {errors.hardware_slot ? (
+              <span className="field-error">{firstError(errors.hardware_slot)}</span>
+            ) : null}
           </label>
 
           <label className="field field-switch">

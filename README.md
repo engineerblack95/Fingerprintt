@@ -371,6 +371,7 @@ X-Device-API-Key: <DEVICE_API_KEY>
   "device_id": "FP-FRONT-01",
   "status": "MEMBER",
   "member_id": 6,
+  "hardware_slot": 6,
   "timestamp": "2026-11-07T09:30:00Z",
   "synced_from_device": false
 }
@@ -379,11 +380,18 @@ X-Device-API-Key: <DEVICE_API_KEY>
 Rules enforced by the server:
 
 - `UNKNOWN` must send `member_id: null`.
-- `MEMBER`/`VISITOR` must send an existing, active member whose role matches the
-  status.
+- The firmware sends a generic `MEMBER` result plus the matched `hardware_slot`.
+  The server resolves `Member.hardware_slot` (or the older `member_id` primary
+  key) and records the person's real `MEMBER`/`VISITOR` status.
+- If a stored sensor slot has no registered person, the event is recorded as
+  `UNKNOWN` and the terminal shows `UNKNOWN PERSON` / `Access denied`.
 - The device must be registered first.
 - Timestamps more than 5 minutes in the future are rejected; events older than
   2 minutes are marked as buffered/offline syncs.
+
+The response includes `role`, `role_display`, `lcd_line1` and `lcd_line2`. The
+firmware uses those lines after a scan, so the LCD shows `MEMBER ACCESS`,
+`VISITOR ACCESS` or `UNKNOWN PERSON` according to the assigned role.
 
 ### Heartbeat
 
@@ -428,8 +436,11 @@ decrypted **template** (never an image), base64-encoded for transport. Add
 
 ### Remote hardware enrollment (dashboard button)
 
-An administrator signs in, opens **Devices**, and presses **Enroll fingerprint**
-on a terminal. This queues a short-lived `ENROLL` command (default 180 seconds):
+An administrator signs in, opens **Devices**, optionally chooses the person this
+finger belongs to, and presses the large **ENROLL FINGERPRINT** button on a
+terminal. This queues a short-lived `ENROLL` command (default 180 seconds). When
+a person is selected, the reported sensor slot is assigned to them so future
+scans show their `MEMBER`/`VISITOR` role on the LCD:
 
 ```powershell
 # Dashboard request (admin JWT)

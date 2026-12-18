@@ -69,18 +69,22 @@ Device boot
        └─ server marks templates SYNCED
 
 Person scans finger
-  └─ device matches locally against its template store
-       ├─ match MEMBER   → status=MEMBER,  member_id=<id>
-       ├─ match VISITOR  → status=VISITOR, member_id=<id>
-       └─ no match       → status=UNKNOWN, member_id=null
+  └─ device matches locally against its AS608 slot store
+       ├─ slot match    → status=MEMBER (generic), hardware_slot=<slot>
+       └─ no match      → status=UNKNOWN, member_id=null
   └─ POST /api/device/event/
-       └─ validate key, device, member/role, timestamp
+       └─ validate key, device, timestamp
+       └─ resolve hardware_slot → Member.hardware_slot (or legacy Member pk)
+            ├─ active MEMBER  → status=MEMBER,  LCD "MEMBER ACCESS"
+            ├─ active VISITOR → status=VISITOR, LCD "VISITOR ACCESS"
+            └─ no person      → status=UNKNOWN, LCD "UNKNOWN PERSON"
        └─ INSERT EntryLog
        └─ mark device online
        └─ on_commit: WebSocket broadcast + owner email
 
-Admin triggers remote enrollment (button on Devices page, or physical GPIO button)
-  └─ POST /api/devices/{id}/enroll/        (admin JWT, queues ENROLL command)
+Admin triggers remote enrollment (large button on Devices page, or physical GPIO button)
+  └─ POST /api/devices/{id}/enroll/        (admin JWT, optional member_id)
+       └─ selected person is stored on the command for slot assignment
   └─ device idle loop polls POST /api/device/commands/ on LOCAL and RENDER every ~3s
        └─ server marks command DELIVERED (claimed once)
        └─ LCD: "Remote enroll" / "Place finger"
@@ -232,8 +236,10 @@ The terminal sends `X-Device-API-Key`. The key is compared with
 1. API key must be valid.
 2. `device_id` must exist.
 3. `UNKNOWN` must have `member_id = null`.
-4. `MEMBER`/`VISITOR` must reference an existing, **active** member whose role
-   equals the status.
+4. The firmware's generic `MEMBER` event plus `hardware_slot` is resolved to an
+   existing, **active** member; their role becomes the recorded status. Explicit
+   `MEMBER`/`VISITOR` events without a slot still require a matching role.
+   Unassigned slots are recorded as `UNKNOWN`.
 5. Timestamp may not be more than 5 minutes in the future.
 6. Events older than 2 minutes are automatically flagged as buffered syncs.
 
@@ -465,11 +471,12 @@ Used only for dashboard/admin login. Passwords are hashed with Argon2id.
 | `phone_number` | CharField(32) | |
 | `email` | EmailField | not unique (households share addresses) |
 | `role` | CharField(10) | `MEMBER` \| `VISITOR` |
+| `hardware_slot` | PositiveSmallIntegerField | unique, 1-127; AS608 slot holding this person's fingerprint |
 | `photo` | ImageField | upload path `members/<username>/<uuid>.<ext>` |
 | `is_active` | BooleanField | default `True` |
 | `created_at` / `updated_at` | DateTimeField | automatic |
 
-Indexes: `(role, is_active)`, `email`, `full_name`.
+Indexes: `(role, is_active)`, `email`, `full_name`, `hardware_slot`.
 Ordering: newest first.
 
 ### `members.FingerprintTemplate`
@@ -508,6 +515,7 @@ Indexes: `is_online`, `last_seen_at`. Ordering: location, then device id.
 | `command` | CharField(20) | `ENROLL` |
 | `status` | CharField(10) | `PENDING` \| `DELIVERED` \| `COMPLETED` \| `FAILED` \| `EXPIRED` |
 | `requested_by` | FK → User | nullable admin who queued it |
+| `member` | FK → Member | nullable person selected for slot assignment |
 | `hardware_slot` | PositiveSmallIntegerField | nullable, reported sensor slot |
 | `detail` | CharField(255) | device/result message |
 | `created_at` / `delivered_at` / `completed_at` / `expires_at` | DateTimeField | command lifecycle |
@@ -640,7 +648,7 @@ Returns the same `user` object. Requires a bearer token.
 **Create / update fields**
 
 ```
-username, full_name, phone_number, email, role, photo, is_active
+username, full_name, phone_number, email, role, hardware_slot, photo, is_active
 ```
 
 Multipart example:
@@ -668,6 +676,7 @@ curl.exe -X POST http://127.0.0.1:8000/api/members/ `
   "email": "amina.keza@example.com",
   "role": "MEMBER",
   "role_display": "Member",
+  "hardware_slot": 6,
   "photo": "http://127.0.0.1:8000/media/members/amina.k/abc.png",
   "photo_url": "http://127.0.0.1:8000/media/members/amina.k/abc.png",
   "is_active": true,
@@ -809,17 +818,22 @@ Read-only, paginated. Supports `?search=` against location or device id.
 
 Administrator only (staff/superuser). Queues a short-lived `ENROLL` command for
 the terminal and triggers the same two-step sensor enrollment as the physical
-button. Repeating the call while a command is pending/in progress returns the
-existing command (`200`); a new command returns `201`.
+button. An optional `member_id` assigns the reported sensor slot to that person
+on success, which is what drives role-aware LCD messages on later scans.
+Repeating the call while a command is pending/in progress returns the existing
+command (`200`); a new command returns `201`.
 
 ```json
 {
-  "detail": "Remote enrollment armed. The device will start on its next poll - place the finger on the sensor twice.",
+  "member_id": 6,
+  "detail": "Remote enrollment armed. The device will start on its next poll - place the finger on the sensor twice. Slot will be assigned to Amina Keza.",
   "command": {
     "id": 7,
     "command": "ENROLL",
     "status": "PENDING",
     "hardware_slot": null,
+    "member_id": 6,
+    "member_name": "Amina Keza",
     "detail": "",
     "created_at": "2026-12-18T11:30:00+02:00",
     "delivered_at": null,
@@ -843,14 +857,20 @@ All three endpoints require `X-Device-API-Key`. Missing or wrong keys return
 ```json
 {
   "device_id": "FP-FRONT-01",
-  "status": "VISITOR",
+  "status": "MEMBER",
   "member_id": 9,
+  "hardware_slot": 9,
   "timestamp": "2026-11-07T09:30:00Z",
   "synced_from_device": false
 }
 ```
 
-- `timestamp` and `synced_from_device` are optional.
+- `timestamp`, `synced_from_device` and `hardware_slot` are optional.
+- The firmware sends generic `MEMBER` plus the matched slot. The server resolves
+  the assigned person and records their real `MEMBER`/`VISITOR` status.
+- An unmatched/unassigned slot is recorded as `UNKNOWN`.
+- The response adds `role`, `role_display`, `lcd_line1` and `lcd_line2` for the
+  terminal: `MEMBER ACCESS`, `VISITOR ACCESS` or `UNKNOWN PERSON`.
 - Returns `201` with the created log object.
 - Errors: `400` for validation, `401` for auth, `404` for unknown device in the
   heartbeat/sync endpoints.
@@ -883,6 +903,7 @@ All three endpoints require `X-Device-API-Key`. Missing or wrong keys return
       "username": "amina.k",
       "full_name": "Amina Keza",
       "role": "MEMBER",
+      "hardware_slot": 6,
       "template_data": "<base64>",
       "updated_at": "2026-11-07T09:29:00+02:00"
     }

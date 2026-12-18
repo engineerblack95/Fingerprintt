@@ -11,7 +11,7 @@
  *   - Enrollment button on GPIO 4 (INPUT_PULLUP, button to GND)
  *
  * Behaviour (updated, existing behaviour preserved):
- *   - Idle LCD: "Smart Entry System" / "Place finger"
+ *   - Idle LCD: "Smart Entry is ready" / "Place finger to enter".
  *   - Physical button starts enrollment (same as before).
  *   - Dashboard admin button queues an ENROLL command. While no finger is on
  *     the sensor, the firmware polls BOTH the local server and Render. When a
@@ -20,9 +20,13 @@
  *     server that issued the command.
  *   - A finger that already exists in sensor slots 1-127 is rejected before a
  *     second enrollment can store it again.
- *   - Normal scan: local match -> MEMBER; no match -> UNKNOWN. Every event is
- *     posted to the local server first and then to Render, so BOTH dashboards
- *     capture the same real-time data when both are reachable.
+ *   - Normal scan: a local match posts the matched slot to both servers. The
+ *     server resolves the person assigned to that slot and returns the role,
+ *     so the LCD shows "MEMBER ACCESS" or "VISITOR ACCESS". An unmatched finger
+ *     (or a stored slot with no registered person) shows "UNKNOWN PERSON".
+ *     Enrollment-only messages never appear during a normal scan.
+ *   - Every event is posted to the local server first and then to Render, so
+ *     BOTH dashboards capture the same real-time data when both are reachable.
  *
  * Required Arduino libraries:
  *   - Adafruit Fingerprint Sensor Library
@@ -94,6 +98,12 @@ bool wifiReady = false;
 unsigned long lastWifiAttempt = 0;
 const unsigned long WIFI_RETRY_INTERVAL = 30000;
 int lastDuplicateSlot = 0;
+
+// Role-aware text returned by the last successful event POST.
+String accessStatus = "";
+String accessRole = "";
+String accessLine1 = "";
+String accessLine2 = "";
 
 // ==========================================
 // 4. SETUP
@@ -225,19 +235,37 @@ void processScan() {
 
   if (p == FINGERPRINT_OK) {
     const int matchedID = finger.fingerID;
+    showMessage("Checking...", "");
+
+    // The server resolves this AS608 slot to a registered person and returns
+    // the role-aware LCD lines. No enrollment message is shown here.
+    sendEventToDjango("MEMBER", matchedID, matchedID);
+
     digitalWrite(BLUE_LED, LOW);
-    digitalWrite(GREEN_LED, HIGH);
-    beep(1200, 180);
-    showMessage("ACCESS GRANTED", "ID: " + String(matchedID));
-    sendEventToDjango("MEMBER", matchedID);
-    delay(2500);
-    digitalWrite(GREEN_LED, LOW);
+    if (accessStatus == "UNKNOWN") {
+      digitalWrite(RED_LED, HIGH);
+      beep(450, 800);
+      showMessage(accessLine1, accessLine2);
+      delay(2500);
+      digitalWrite(RED_LED, LOW);
+    } else {
+      digitalWrite(GREEN_LED, HIGH);
+      beep(1200, 180);
+      if (accessLine1.length() > 0) {
+        showMessage(accessLine1, accessLine2);
+      } else {
+        // Offline fallback preserves the previous local-match behaviour.
+        showMessage("ACCESS GRANTED", "ID: " + String(matchedID));
+      }
+      delay(2500);
+      digitalWrite(GREEN_LED, LOW);
+    }
   } else if (p == FINGERPRINT_NOTFOUND) {
     digitalWrite(BLUE_LED, LOW);
     digitalWrite(RED_LED, HIGH);
     beep(450, 800);
     showMessage("UNKNOWN PERSON", "Access denied");
-    sendEventToDjango("UNKNOWN", 0);
+    sendEventToDjango("UNKNOWN", 0, 0);
     delay(2500);
     digitalWrite(RED_LED, LOW);
   } else {
@@ -285,7 +313,7 @@ void startEnrollmentProcess(int commandId, int commandSource) {
     showMessage("Syncing...", "Slot " + String(nextId));
 
     // Post to local AND cloud so both projects capture the enrollment.
-    const bool synced = sendEventToDjango("ENROLLED", nextId);
+    const bool synced = sendEventToDjango("ENROLLED", nextId, nextId);
     const bool commandReported = sendCommandResult(
       commandSource,
       commandId,
@@ -462,8 +490,8 @@ int httpPostJson(const char* url, bool secure, const String& payload,
   return code;
 }
 
-bool postToEndpoint(const char* url, bool secure, const String& payload) {
-  String response;
+bool postToEndpoint(const char* url, bool secure, const String& payload,
+                     String& response) {
   const int code = httpPostJson(
     url, secure, payload, secure ? 30000 : 5000, &response
   );
@@ -476,7 +504,31 @@ bool postToEndpoint(const char* url, bool secure, const String& payload) {
   return code >= 200 && code < 300;
 }
 
-bool sendEventToDjango(const String& status, int memberId) {
+void applyEventResponse(const String& response) {
+  accessStatus = "";
+  accessRole = "";
+  accessLine1 = "";
+  accessLine2 = "";
+
+  if (response.length() == 0) return;
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(2048);
+#endif
+  if (deserializeJson(doc, response)) {
+    Serial.println("Event response: invalid JSON.");
+    return;
+  }
+
+  accessStatus = doc["status"] | "";
+  accessRole = doc["role"] | "";
+  accessLine1 = doc["lcd_line1"] | "";
+  accessLine2 = doc["lcd_line2"] | "";
+}
+
+bool sendEventToDjango(const String& status, int memberId, int hardwareSlot) {
   if (WiFi.status() != WL_CONNECTED) {
     if (!connectWiFi()) {
       Serial.println("Cannot send event: WiFi is offline.");
@@ -492,17 +544,34 @@ bool sendEventToDjango(const String& status, int memberId) {
   doc["device_id"] = DEVICE_ID;
   doc["status"] = status;
   doc["member_id"] = memberId;
+  if (hardwareSlot > 0) {
+    doc["hardware_slot"] = hardwareSlot;
+  }
 
   String payload;
   serializeJson(doc, payload);
 
   // Send to BOTH servers. The old "local first, otherwise cloud" behaviour
   // meant the deployed project missed events whenever the PC was online.
+  String localResponse;
+  String cloudResponse;
   Serial.println("Trying LOCAL server...");
-  const bool localOk = postToEndpoint(LOCAL_API_URL, false, payload);
+  const bool localOk = postToEndpoint(
+    LOCAL_API_URL, false, payload, localResponse
+  );
 
   Serial.println("Trying CLOUD server...");
-  const bool cloudOk = postToEndpoint(CLOUD_API_URL, true, payload);
+  const bool cloudOk = postToEndpoint(
+    CLOUD_API_URL, true, payload, cloudResponse
+  );
+
+  // Use the first successful server's role text. Local wins when reachable;
+  // the deployed dashboard still receives every event either way.
+  if (localOk) {
+    applyEventResponse(localResponse);
+  } else if (cloudOk) {
+    applyEventResponse(cloudResponse);
+  }
 
   if (!localOk && !cloudOk) {
     Serial.println("Both Local and Cloud failed.");
@@ -661,8 +730,8 @@ void waitForFingerRemoved(unsigned long timeoutMs) {
 
 void showIdleScreen() {
   lcd.clear();
-  lcdLine(0, "Smart Entry System");
-  lcdLine(1, wifiReady ? "Place finger" : "WiFi offline");
+  lcdLine(0, "Smart Entry is ready");
+  lcdLine(1, wifiReady ? "Place finger to enter" : "WiFi offline");
 }
 
 void showMessage(const String& line1, const String& line2) {

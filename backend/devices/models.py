@@ -2,6 +2,8 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from members.models import Member
+
 
 class Device(models.Model):
     """A physical fingerprint terminal installed at a location."""
@@ -67,6 +69,16 @@ class DeviceCommand(models.Model):
         related_name="device_commands",
     )
     hardware_slot = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Optional: when an administrator selects a person before enrolling, the
+    # reported sensor slot is assigned to that person so future scans can show
+    # the correct MEMBER/VISITOR message on the terminal.
+    member = models.ForeignKey(
+        Member,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="device_commands",
+    )
     detail = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     delivered_at = models.DateTimeField(null=True, blank=True)

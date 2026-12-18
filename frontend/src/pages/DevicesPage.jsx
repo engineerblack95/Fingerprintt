@@ -8,7 +8,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 
-import { devicesApi, getErrorMessage } from '../api/client';
+import { devicesApi, getErrorMessage, membersApi } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { formatDateTime, timeAgo } from '../utils/format';
@@ -40,7 +40,15 @@ function enrollmentMessage(command) {
   }
 }
 
-function DeviceCard({ device, canManage, onEnroll, enrolling }) {
+function DeviceCard({
+  device,
+  canManage,
+  members,
+  selectedMemberId,
+  onMemberChange,
+  onEnroll,
+  enrolling,
+}) {
   const online = device.is_online;
   const enrollment = device.remote_enrollment;
   const enrollmentActive = ACTIVE_ENROLLMENT_STATUSES.has(enrollment?.status);
@@ -81,9 +89,26 @@ function DeviceCard({ device, canManage, onEnroll, enrolling }) {
 
       {canManage ? (
         <div className="device-card-actions">
+          <label className="enroll-assign-label">
+            <span>Assign this fingerprint to</span>
+            <select
+              className="select enroll-person-select"
+              value={selectedMemberId || ''}
+              onChange={(event) => onMemberChange(event.target.value)}
+              disabled={enrolling || enrollmentActive}
+            >
+              <option value="">Unassigned (button-only enrollment)</option>
+              {members.map((member) => (
+                <option key={member.id} value={member.id}>
+                  {member.full_name} · {member.role === 'VISITOR' ? 'Visitor' : 'Member'}
+                  {member.hardware_slot ? ` · slot ${member.hardware_slot}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
           <button
             type="button"
-            className="btn btn-primary btn-sm device-enroll-btn"
+            className="btn btn-primary enroll-btn-main"
             onClick={() => onEnroll(device)}
             disabled={enrolling || enrollmentActive}
             title={
@@ -92,14 +117,23 @@ function DeviceCard({ device, canManage, onEnroll, enrolling }) {
                 : 'The device is offline; the command will run when it reconnects before it expires.'
             }
           >
-            {enrolling ? <Spinner size={14} /> : <Fingerprint size={15} />}
-            {enrolling
-              ? 'Arming…'
-              : enrollmentActive
-                ? enrollment.status === 'DELIVERED'
-                  ? 'Enrollment running'
-                  : 'Command queued'
-                : 'Enroll fingerprint'}
+            {enrolling ? <Spinner size={20} /> : <Fingerprint size={22} />}
+            <span>
+              <strong>
+                {enrolling
+                  ? 'Arming enrollment…'
+                  : enrollmentActive
+                    ? enrollment.status === 'DELIVERED'
+                      ? 'Enrollment running'
+                      : 'Command queued'
+                    : 'ENROLL FINGERPRINT'}
+              </strong>
+              <small>
+                {enrollmentActive
+                  ? 'Waiting for the terminal'
+                  : 'Place finger twice on the sensor'}
+              </small>
+            </span>
           </button>
         </div>
       ) : null}
@@ -117,6 +151,8 @@ export function DevicesPage() {
   const toast = useToast();
   const isAdmin = Boolean(user?.is_staff || user?.is_superuser);
   const [devices, setDevices] = useState([]);
+  const [members, setMembers] = useState([]);
+  const [selectedMemberId, setSelectedMemberId] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
@@ -147,6 +183,22 @@ export function DevicesPage() {
     loadDevices();
   }, [loadDevices, refreshKey]);
 
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    membersApi
+      .list({ page_size: 100, is_active: 'true' })
+      .then(({ data }) => {
+        if (!cancelled) setMembers(data.results || data);
+      })
+      .catch(() => {
+        if (!cancelled) setMembers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, refreshKey]);
+
   const hasActiveEnrollment = devices.some((device) =>
     ACTIVE_ENROLLMENT_STATUSES.has(device.remote_enrollment?.status),
   );
@@ -162,7 +214,9 @@ export function DevicesPage() {
   const handleEnroll = async (device) => {
     setEnrollingId(device.id);
     try {
-      const { data } = await devicesApi.enroll(device.id);
+      const { data } = await devicesApi.enroll(device.id, {
+        member_id: selectedMemberId || null,
+      });
       toast.success(data.detail || 'Remote enrollment command queued.');
       if (data.command) {
         setDevices((current) =>
@@ -249,6 +303,9 @@ export function DevicesPage() {
               key={device.id}
               device={device}
               canManage={isAdmin}
+              members={members}
+              selectedMemberId={selectedMemberId}
+              onMemberChange={setSelectedMemberId}
               onEnroll={handleEnroll}
               enrolling={enrollingId === device.id}
             />

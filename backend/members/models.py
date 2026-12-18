@@ -1,6 +1,7 @@
 import uuid
 from pathlib import Path
 
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -22,6 +23,16 @@ class Member(models.Model):
     phone_number = models.CharField(max_length=32)
     email = models.EmailField()
     role = models.CharField(max_length=10, choices=Role.choices, default=Role.MEMBER)
+    # Links this person to the AS608 slot that holds their fingerprint. The
+    # device only knows slot numbers, so this is what lets the terminal show the
+    # correct member/visitor message after a local match.
+    hardware_slot = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        unique=True,
+        validators=[MinValueValidator(1), MaxValueValidator(127)],
+        help_text="AS608 sensor slot (1-127) holding this person's fingerprint.",
+    )
     photo = models.ImageField(upload_to=member_photo_upload_to)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -33,6 +44,7 @@ class Member(models.Model):
             models.Index(fields=["role", "is_active"]),
             models.Index(fields=["email"]),
             models.Index(fields=["full_name"]),
+            models.Index(fields=["hardware_slot"]),
         ]
 
     def __str__(self) -> str:

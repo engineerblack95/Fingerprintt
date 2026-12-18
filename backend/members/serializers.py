@@ -43,6 +43,7 @@ class MemberSerializer(serializers.ModelSerializer):
             "email",
             "role",
             "role_display",
+            "hardware_slot",
             "photo",
             "photo_url",
             "is_active",
@@ -76,6 +77,7 @@ class MemberWriteSerializer(serializers.ModelSerializer):
             "phone_number",
             "email",
             "role",
+            "hardware_slot",
             "photo",
             "is_active",
         )

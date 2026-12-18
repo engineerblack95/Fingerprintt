@@ -55,6 +55,9 @@ export function MemberCard({ member, canManage = false, onEdit, onDelete, onEnro
         <span className={`fp-chip ${fingerprintState.className}`}>
           <Fingerprint size={13} /> {fingerprintState.label}
         </span>
+        {member.hardware_slot ? (
+          <span className="fp-chip fp-pending">Sensor slot {member.hardware_slot}</span>
+        ) : null}
         <span className="member-created">Added {formatDate(member.created_at)}</span>
       </div>
 

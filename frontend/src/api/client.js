@@ -120,7 +120,7 @@ export const logsApi = {
 
 export const devicesApi = {
   list: (params) => api.get('/devices/', { params }),
-  enroll: (id) => api.post(`/devices/${id}/enroll/`),
+  enroll: (id, payload = {}) => api.post(`/devices/${id}/enroll/`, payload),
 };
 
 export const dashboardApi = {

@@ -17,7 +17,7 @@ from logs.models import EntryLog
 from logs.serializers import EntryLogSerializer
 from logs.services import record_entry
 from members.crypto import InvalidToken, decrypt_template
-from members.models import FingerprintTemplate
+from members.models import FingerprintTemplate, Member
 
 from .authentication import DeviceAPIKeyAuthentication, IsDeviceAuthenticated
 from .models import Device, DeviceCommand
@@ -34,6 +34,23 @@ from .serializers import (
 from .utils import is_device_online
 
 logger = logging.getLogger(__name__)
+
+
+def _lcd_text(log: EntryLog) -> tuple[str, str, str, str]:
+    """Role-aware text the terminal can display immediately after a scan."""
+    if log.status == EntryLog.Status.UNKNOWN:
+        return "UNKNOWN", "Unknown / Intruder", "UNKNOWN PERSON", "Access denied"
+    if log.status == EntryLog.Status.ENROLLED:
+        slot = log.hardware_slot or "?"
+        return "ENROLLED", "Hardware enrolled", "ENROLLED OK", f"Slot {slot}"
+
+    role = log.member_role or (log.member.role if log.member else "")
+    role_label = dict(EntryLog.Status.choices).get(role, "Member")
+    name = log.display_member_name
+    first_name = name.split()[0] if name else "Welcome"
+    line1 = "VISITOR ACCESS" if role == EntryLog.Status.VISITOR else "MEMBER ACCESS"
+    line2 = f"Welcome {first_name}"[:16]
+    return role, role_label, line1, line2
 
 
 class DeviceEventView(APIView):
@@ -56,6 +73,15 @@ class DeviceEventView(APIView):
             synced_from_device=data["synced_from_device"],
         )
 
+        role, role_label, lcd_line1, lcd_line2 = _lcd_text(log)
+        payload = {
+            **EntryLogSerializer(log).data,
+            "role": role,
+            "role_display": role_label,
+            "lcd_line1": lcd_line1,
+            "lcd_line2": lcd_line2,
+        }
+
         # Hardware enrollment is an informational system event, not an access
         # attempt, so it returns 200 OK instead of 201 Created.
         response_status = (
@@ -63,7 +89,7 @@ class DeviceEventView(APIView):
             if data["status"] == EntryLog.Status.ENROLLED
             else status.HTTP_201_CREATED
         )
-        return Response(EntryLogSerializer(log).data, status=response_status)
+        return Response(payload, status=response_status)
 
 
 class DeviceHeartbeatView(APIView):
@@ -144,6 +170,7 @@ class DeviceTemplateSyncView(APIView):
                     "username": template.member.username,
                     "full_name": template.member.full_name,
                     "role": template.member.role,
+                    "hardware_slot": template.member.hardware_slot,
                     "template_data": base64.b64encode(raw).decode("ascii"),
                     "updated_at": template.updated_at.isoformat(),
                 }
@@ -287,6 +314,15 @@ class DeviceCommandResultView(APIView):
             default_detail = (
                 f"Fingerprint stored in sensor slot {command.hardware_slot}."
             )
+            if command.member_id and command.hardware_slot:
+                with transaction.atomic():
+                    Member.objects.filter(
+                        hardware_slot=command.hardware_slot
+                    ).exclude(pk=command.member_id).update(hardware_slot=None)
+                    Member.objects.filter(pk=command.member_id).update(
+                        hardware_slot=command.hardware_slot
+                    )
+                command.member.refresh_from_db()
         else:
             command.status = DeviceCommand.Status.FAILED
             command.hardware_slot = None
@@ -336,6 +372,24 @@ class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
     def enroll(self, request, pk=None):
         """Queue remote fingerprint enrollment for one terminal (admin only)."""
         device = self.get_object()
+
+        member = None
+        raw_member_id = request.data.get("member_id")
+        if raw_member_id not in (None, "", 0, "0"):
+            try:
+                member_id = int(raw_member_id)
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "member_id must be a valid person id."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            member = Member.objects.filter(pk=member_id, is_active=True).first()
+            if member is None:
+                return Response(
+                    {"detail": "No active person has that member_id."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         now = timezone.now()
         expires_at = now + timedelta(seconds=settings.DEVICE_COMMAND_TTL_SECONDS)
 
@@ -374,6 +428,7 @@ class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
                 command=DeviceCommand.Command.ENROLL,
                 status=DeviceCommand.Status.PENDING,
                 requested_by=request.user,
+                member=member,
                 expires_at=expires_at,
             )
 
@@ -382,6 +437,8 @@ class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
             "Remote enrollment armed. The device will start on its next poll - "
             "place the finger on the sensor twice."
         )
+        if member is not None:
+            detail += f" Slot will be assigned to {member.full_name}."
         if not is_device_online(device, now):
             detail += (
                 f" The device is currently offline; this command expires in "
