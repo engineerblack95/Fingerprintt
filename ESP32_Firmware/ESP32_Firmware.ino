@@ -1,5 +1,6 @@
 /*
  * Smart Entry System ESP32 firmware (ESP32_Firmware.ino)
+ * Dual-Mode: Local Django Server + Online Render Server
  * ---------------------------------------------------------------------------
  * Hardware:
  *   - ESP32 dev board
@@ -9,14 +10,19 @@
  *   - Active buzzer
  *   - Enrollment button on GPIO 4 (INPUT_PULLUP, button to GND)
  *
- * Behaviour:
- *   - Idle LCD: "Smart Entry System Ready"
- *   - Button press OR dashboard command: find the next free AS608 slot
- *     (1-127), run the two-step enrollment, store locally, then POST status
- *     "ENROLLED" to Django.
- *   - Normal scan: local match -> POST "MEMBER"; no match -> POST "UNKNOWN".
- *   - While idle, poll /api/device/commands/ for admin-triggered enrollment
- *     when the physical button is unavailable.
+ * Behaviour (updated, existing behaviour preserved):
+ *   - Idle LCD: "Smart Entry System" / "Place finger"
+ *   - Physical button starts enrollment (same as before).
+ *   - Dashboard admin button queues an ENROLL command. While no finger is on
+ *     the sensor, the firmware polls BOTH the local server and Render. When a
+ *     command is claimed, LCD says "Remote enroll" / "Place finger" and the
+ *     same two-step enrollment runs. The result is reported back to the exact
+ *     server that issued the command.
+ *   - A finger that already exists in sensor slots 1-127 is rejected before a
+ *     second enrollment can store it again.
+ *   - Normal scan: local match -> MEMBER; no match -> UNKNOWN. Every event is
+ *     posted to the local server first and then to Render, so BOTH dashboards
+ *     capture the same real-time data when both are reachable.
  *
  * Required Arduino libraries:
  *   - Adafruit Fingerprint Sensor Library
@@ -33,16 +39,31 @@
 #include <Adafruit_Fingerprint.h>
 #include <ArduinoJson.h>
 
+// Custom result used only inside this firmware. It never collides with the
+// Adafruit_Fingerprint status codes (0x00-0x13).
+#define FINGERPRINT_ALREADY_ENROLLED 0xFE
+
 // ==========================================
-// 1. CONFIGURATION - EDIT THESE VALUES
+// 1. CONFIGURATION - REAL VALUES (UNCHANGED)
 // ==========================================
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-const char* API_URL = "https://fingerprint-backend-7032.onrender.com/api/device/event/";
-const char* COMMAND_POLL_URL = "https://fingerprint-backend-7032.onrender.com/api/device/commands/";
-const char* COMMAND_RESULT_URL = "https://fingerprint-backend-7032.onrender.com/api/device/commands/result/";
-const char* DEVICE_API_KEY = "YOUR_DEVICE_API_KEY";
-const char* DEVICE_ID = "ESP32-01";
+const char* WIFI_SSID = "Infinix SMART 9";
+const char* WIFI_PASSWORD = "Black9999";
+
+// Local Django backend (PC IP)
+const char* LOCAL_API_URL = "http://192.168.134.212:8000/api/device/event/";
+
+// Online Render backend
+const char* CLOUD_API_URL  = "https://fingerprint-backend-7032.onrender.com/api/device/event/";
+
+// Remote enrollment command endpoints (local + cloud)
+const char* LOCAL_COMMAND_POLL_URL   = "http://192.168.134.212:8000/api/device/commands/";
+const char* LOCAL_COMMAND_RESULT_URL = "http://192.168.134.212:8000/api/device/commands/result/";
+const char* CLOUD_COMMAND_POLL_URL   = "https://fingerprint-backend-7032.onrender.com/api/device/commands/";
+const char* CLOUD_COMMAND_RESULT_URL = "https://fingerprint-backend-7032.onrender.com/api/device/commands/result/";
+
+const char* DEVICE_API_KEY = "2ES3ry9YFm_DZPvTsy533IeCWom1TFBhuJeyqwyLCKQ";
+const char* DEVICE_ID      = "ESP32-01";
+
 const unsigned long COMMAND_POLL_INTERVAL_MS = 3000;
 
 // ==========================================
@@ -54,7 +75,7 @@ const unsigned long COMMAND_POLL_INTERVAL_MS = 3000;
 #define GREEN_LED 25
 #define BLUE_LED 26
 #define RED_LED 27
-#define ENROLL_BUTTON_PIN 4  // Button between GPIO 4 and GND
+#define ENROLL_BUTTON_PIN 4
 
 // ==========================================
 // 3. OBJECTS & GLOBAL STATE
@@ -63,13 +84,25 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 HardwareSerial mySerial(2);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
 
+enum CommandSource {
+  SOURCE_NONE  = 0,
+  SOURCE_LOCAL = 1,
+  SOURCE_CLOUD = 2
+};
+
 bool wifiReady = false;
+unsigned long lastWifiAttempt = 0;
+const unsigned long WIFI_RETRY_INTERVAL = 30000;
+int lastDuplicateSlot = 0;
 
 // ==========================================
 // 4. SETUP
 // ==========================================
 void setup() {
   Serial.begin(115200);
+  delay(500);
+
+  Wire.begin(21, 22);
 
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(GREEN_LED, OUTPUT);
@@ -79,9 +112,11 @@ void setup() {
   ledsOff();
   digitalWrite(BUZZER_PIN, LOW);
 
+  Serial.println("\n--- Smart Entry System Boot ---");
+
   lcd.init();
   lcd.backlight();
-  showMessage("Smart Entry System boot", "Starting...");
+  showMessage("Smart Entry System", "Starting...");
 
   connectWiFi();
 
@@ -98,6 +133,12 @@ void setup() {
   }
 
   Serial.println("Fingerprint sensor ready.");
+  finger.getParameters();
+  Serial.print("Sensor capacity: ");
+  Serial.println(finger.capacity);
+  Serial.print("Stored templates: ");
+  Serial.println(finger.templateCount);
+
   showMessage("Sensor Ready", "");
   delay(1000);
   showIdleScreen();
@@ -107,35 +148,45 @@ void setup() {
 // 5. MAIN LOOP
 // ==========================================
 void loop() {
-  // Keep the WiFi link healthy without blocking normal scans.
-  static unsigned long lastWifiCheck = 0;
-  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiCheck > 30000) {
-    lastWifiCheck = millis();
-    wifiReady = false;
-    connectWiFi();
-    showIdleScreen();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastWifiAttempt > WIFI_RETRY_INTERVAL) {
+      lastWifiAttempt = millis();
+      wifiReady = false;
+      connectWiFi();
+      showIdleScreen();
+    }
+  } else {
+    wifiReady = true;
   }
 
-  // Enrollment button has priority over normal scanning.
+  // Physical button has priority, exactly as before.
   if (buttonPressed()) {
-    startEnrollmentProcess(0);
+    startEnrollmentProcess(0, SOURCE_NONE);
     return;
   }
 
-  // Poll for a finger. Only enter the scan flow when an image is captured so
-  // the idle LCD does not flicker. While no finger is present, poll Django for
-  // a dashboard-triggered enrollment command (backup for the physical button).
+  // Poll for a finger first so scanning is never delayed by network calls.
   uint8_t p = finger.getImage();
   if (p == FINGERPRINT_NOFINGER) {
+    // While idle, check both servers for a dashboard-triggered enrollment.
     static unsigned long lastCommandPoll = 0;
     if (WiFi.status() == WL_CONNECTED &&
         millis() - lastCommandPoll >= COMMAND_POLL_INTERVAL_MS) {
       lastCommandPoll = millis();
-      const int commandId = pollEnrollmentCommand();
+
+      int commandId = pollCommandsFromServer(LOCAL_COMMAND_POLL_URL, false);
+      int source = SOURCE_LOCAL;
+
+      // If local has no command, ask the deployed backend too.
+      if (commandId <= 0) {
+        commandId = pollCommandsFromServer(CLOUD_COMMAND_POLL_URL, true);
+        source = SOURCE_CLOUD;
+      }
+
       if (commandId > 0) {
-        showMessage("Remote enroll", "Starting...");
-        delay(300);
-        startEnrollmentProcess(commandId);
+        showMessage("Remote enroll", "Place finger");
+        delay(1200);
+        startEnrollmentProcess(commandId, source);
         lastCommandPoll = millis();
         return;
       }
@@ -174,24 +225,19 @@ void processScan() {
 
   if (p == FINGERPRINT_OK) {
     const int matchedID = finger.fingerID;
-
     digitalWrite(BLUE_LED, LOW);
     digitalWrite(GREEN_LED, HIGH);
     beep(1200, 180);
-
     showMessage("ACCESS GRANTED", "ID: " + String(matchedID));
     sendEventToDjango("MEMBER", matchedID);
-
     delay(2500);
     digitalWrite(GREEN_LED, LOW);
   } else if (p == FINGERPRINT_NOTFOUND) {
     digitalWrite(BLUE_LED, LOW);
     digitalWrite(RED_LED, HIGH);
     beep(450, 800);
-
     showMessage("UNKNOWN PERSON", "Access denied");
     sendEventToDjango("UNKNOWN", 0);
-
     delay(2500);
     digitalWrite(RED_LED, LOW);
   } else {
@@ -204,11 +250,17 @@ void processScan() {
 // ==========================================
 // 7. ENROLLMENT FLOW
 // ==========================================
-void startEnrollmentProcess(int commandId) {
+void startEnrollmentProcess(int commandId, int commandSource) {
   ledsOff();
   digitalWrite(BLUE_LED, HIGH);
-  showMessage("Finding slot...", "");
 
+  if (commandId > 0) {
+    // Admin pressed the button on the dashboard.
+    showMessage("Remote enroll", "Place finger");
+    delay(1200);
+  }
+
+  showMessage("Finding slot...", "");
   const int nextId = findNextFreeSlot();
 
   if (nextId < 0) {
@@ -216,9 +268,8 @@ void startEnrollmentProcess(int commandId) {
     digitalWrite(RED_LED, HIGH);
     beep(400, 800);
     showMessage("Memory full", "No free slot");
-    if (commandId > 0) {
-      sendCommandResultToDjango(commandId, false, 0, "No free fingerprint slot on the sensor.");
-    }
+    sendCommandResult(commandSource, commandId, false, 0,
+                      "No free fingerprint slot on the sensor.");
     delay(2500);
     digitalWrite(RED_LED, LOW);
     showIdleScreen();
@@ -232,18 +283,18 @@ void startEnrollmentProcess(int commandId) {
 
   if (result == FINGERPRINT_OK) {
     showMessage("Syncing...", "Slot " + String(nextId));
-    const bool logged = sendEventToDjango("ENROLLED", nextId);
-    const bool commandReported =
-      commandId <= 0 ||
-      sendCommandResultToDjango(
-        commandId,
-        true,
-        nextId,
-        "Fingerprint stored in sensor slot " + String(nextId) + "."
-      );
-    const bool synced = logged && commandReported;
 
-    if (synced) {
+    // Post to local AND cloud so both projects capture the enrollment.
+    const bool synced = sendEventToDjango("ENROLLED", nextId);
+    const bool commandReported = sendCommandResult(
+      commandSource,
+      commandId,
+      true,
+      nextId,
+      "Fingerprint stored in sensor slot " + String(nextId) + "."
+    );
+
+    if (synced && commandReported) {
       digitalWrite(BLUE_LED, LOW);
       digitalWrite(GREEN_LED, HIGH);
       beep(1800, 350);
@@ -252,20 +303,28 @@ void startEnrollmentProcess(int commandId) {
       digitalWrite(BLUE_LED, LOW);
       digitalWrite(RED_LED, HIGH);
       beep(500, 500);
-      showMessage("Enrolled OK!", "Cloud sync failed");
+      showMessage("Enrolled OK!", "Sync failed");
     }
 
     delay(2500);
     ledsOff();
     waitForFingerRemoved(3000);
   } else {
-    if (commandId > 0) {
-      sendCommandResultToDjango(commandId, false, 0, "Enrollment did not complete on the device.");
+    String detail = "Enrollment did not complete on the device.";
+    if (result == FINGERPRINT_ALREADY_ENROLLED) {
+      detail = "This finger is already enrolled in slot " +
+               String(lastDuplicateSlot) + ".";
+      showMessage("Already enrolled", "Slot " + String(lastDuplicateSlot));
+    } else if (result == FINGERPRINT_ENROLLMISMATCH) {
+      detail = "The two fingerprints did not match.";
+      showMessage("Fingers differ", "Try again");
     }
+
+    sendCommandResult(commandSource, commandId, false, 0, detail);
+
     digitalWrite(BLUE_LED, LOW);
     digitalWrite(RED_LED, HIGH);
     beep(400, 800);
-    showMessage("Enroll failed", "Try again");
     delay(2500);
     digitalWrite(RED_LED, LOW);
     waitForFingerRemoved(2000);
@@ -277,7 +336,7 @@ void startEnrollmentProcess(int commandId) {
 int findNextFreeSlot() {
   for (int id = 1; id <= 127; id++) {
     const uint8_t result = finger.loadModel(id);
-    if (result == FINGERPRINT_NOTFOUND) {
+    if (result == FINGERPRINT_NOTFOUND || result == 0x0C) {
       return id;
     }
     delay(2);
@@ -290,16 +349,12 @@ uint8_t enrollFingerprint(uint8_t id) {
   lcdLine(0, "Enroll slot " + String(id));
   lcdLine(1, "Place finger");
 
-  // ----- Step 1: first image -----
   uint8_t p = FINGERPRINT_NOFINGER;
   unsigned long start = millis();
   while (p != FINGERPRINT_OK && millis() - start < 20000) {
     p = finger.getImage();
-    if (p == FINGERPRINT_NOFINGER) {
-      delay(50);
-    } else if (p != FINGERPRINT_OK) {
-      delay(80);
-    }
+    if (p == FINGERPRINT_NOFINGER) delay(50);
+    else if (p != FINGERPRINT_OK) delay(80);
   }
   if (p != FINGERPRINT_OK) {
     showMessage("Enroll timeout", "Try again");
@@ -312,23 +367,29 @@ uint8_t enrollFingerprint(uint8_t id) {
     return p;
   }
 
-  // ----- Step 2: remove finger -----
+  // Duplicate guard: a finger already stored in any slot must not be enrolled
+  // a second time. fingerSearch() searches buffer 1 against all templates.
+  lastDuplicateSlot = 0;
+  const uint8_t duplicateCheck = finger.fingerSearch();
+  if (duplicateCheck == FINGERPRINT_OK) {
+    lastDuplicateSlot = finger.fingerID;
+    showMessage("Already enrolled", "Slot " + String(lastDuplicateSlot));
+    beep(300, 150);
+    return FINGERPRINT_ALREADY_ENROLLED;
+  }
+
   showMessage("Remove finger", "");
   beep(1200, 120);
   delay(1000);
   waitForFingerRemoved(8000);
 
-  // ----- Step 3: second image -----
   showMessage("Place finger", "again");
   p = FINGERPRINT_NOFINGER;
   start = millis();
   while (p != FINGERPRINT_OK && millis() - start < 20000) {
     p = finger.getImage();
-    if (p == FINGERPRINT_NOFINGER) {
-      delay(50);
-    } else if (p != FINGERPRINT_OK) {
-      delay(80);
-    }
+    if (p == FINGERPRINT_NOFINGER) delay(50);
+    else if (p != FINGERPRINT_OK) delay(80);
   }
   if (p != FINGERPRINT_OK) {
     showMessage("Enroll timeout", "Try again");
@@ -341,10 +402,8 @@ uint8_t enrollFingerprint(uint8_t id) {
     return p;
   }
 
-  // ----- Step 4: combine and store -----
   showMessage("Creating model", "...");
   p = finger.createModel();
-
   if (p == FINGERPRINT_ENROLLMISMATCH) {
     showMessage("Fingers differ", "Try again");
     return p;
@@ -366,23 +425,95 @@ uint8_t enrollFingerprint(uint8_t id) {
 }
 
 // ==========================================
-// 8. DJANGO SYNC & REMOTE COMMANDS
+// 8. DJANGO SYNC + REMOTE COMMANDS
 // ==========================================
-int pollEnrollmentCommand() {
-  WiFiClientSecure client;
-  // Render serves a valid certificate. setInsecure() avoids needing to embed
-  // the CA bundle on the ESP32; traffic is still encrypted.
-  client.setInsecure();
-
+int httpPostJson(const char* url, bool secure, const String& payload,
+                 unsigned long timeoutMs, String* response) {
   HTTPClient http;
-  http.setTimeout(2200);
-  if (!http.begin(client, COMMAND_POLL_URL)) {
-    Serial.println("Command poll: HTTP begin failed.");
-    return 0;
+  http.setTimeout(timeoutMs);
+  int code = 0;
+
+  if (secure) {
+    WiFiClientSecure client;
+    // Render presents a valid certificate; setInsecure() avoids shipping a CA
+    // bundle on the ESP32 while keeping the traffic encrypted.
+    client.setInsecure();
+    client.setTimeout(timeoutMs);
+    if (!http.begin(client, url)) {
+      Serial.println("HTTPS begin failed");
+      return 0;
+    }
+  } else {
+    WiFiClient client;
+    client.setTimeout(timeoutMs);
+    if (!http.begin(client, url)) {
+      Serial.println("HTTP begin failed");
+      return 0;
+    }
   }
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-API-Key", DEVICE_API_KEY);
+  code = http.POST(payload);
+  if (response != nullptr) {
+    *response = http.getString();
+  }
+  http.end();
+  return code;
+}
+
+bool postToEndpoint(const char* url, bool secure, const String& payload) {
+  String response;
+  const int code = httpPostJson(
+    url, secure, payload, secure ? 30000 : 5000, &response
+  );
+
+  Serial.print(secure ? "CLOUD POST -> HTTP " : "LOCAL POST -> HTTP ");
+  Serial.print(code);
+  Serial.print(" ");
+  Serial.println(response);
+
+  return code >= 200 && code < 300;
+}
+
+bool sendEventToDjango(const String& status, int memberId) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!connectWiFi()) {
+      Serial.println("Cannot send event: WiFi is offline.");
+      return false;
+    }
+  }
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<256> doc;
+#endif
+  doc["device_id"] = DEVICE_ID;
+  doc["status"] = status;
+  doc["member_id"] = memberId;
+
+  String payload;
+  serializeJson(doc, payload);
+
+  // Send to BOTH servers. The old "local first, otherwise cloud" behaviour
+  // meant the deployed project missed events whenever the PC was online.
+  Serial.println("Trying LOCAL server...");
+  const bool localOk = postToEndpoint(LOCAL_API_URL, false, payload);
+
+  Serial.println("Trying CLOUD server...");
+  const bool cloudOk = postToEndpoint(CLOUD_API_URL, true, payload);
+
+  if (!localOk && !cloudOk) {
+    Serial.println("Both Local and Cloud failed.");
+  }
+  return localOk || cloudOk;
+}
+
+int pollCommandsFromServer(const char* url, bool secure) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!connectWiFi()) return 0;
+  }
 
 #if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument requestDoc;
@@ -394,14 +525,14 @@ int pollEnrollmentCommand() {
   String payload;
   serializeJson(requestDoc, payload);
 
-  const int httpCode = http.POST(payload);
-  const String response = http.getString();
-  http.end();
-
-  if (httpCode != 200) {
-    if (httpCode > 0) {
+  String response;
+  const int code = httpPostJson(
+    url, secure, payload, secure ? 3500 : 1500, &response
+  );
+  if (code != 200) {
+    if (code > 0) {
       Serial.print("Command poll -> HTTP ");
-      Serial.println(httpCode);
+      Serial.println(code);
     }
     return 0;
   }
@@ -421,34 +552,26 @@ int pollEnrollmentCommand() {
     const String name = command["command"] | "";
     const int commandId = command["id"] | 0;
     if (commandId > 0 && name == "ENROLL") {
-      Serial.print("Dashboard enrollment command id=");
-      Serial.println(commandId);
+      Serial.println(
+        (secure ? "CLOUD" : "LOCAL") + String(" enrollment command id=") +
+        String(commandId)
+      );
       return commandId;
     }
   }
   return 0;
 }
 
-bool sendCommandResultToDjango(int commandId, bool success, int hardwareSlot, const String& detail) {
-  if (WiFi.status() != WL_CONNECTED) {
-    if (!connectWiFi()) {
-      Serial.println("Cannot report command result: WiFi is offline.");
-      return false;
-    }
+bool sendCommandResult(int source, int commandId, bool success,
+                       int hardwareSlot, const String& detail) {
+  if (source == SOURCE_NONE || commandId <= 0) {
+    // Physical button press: nothing to report to a dashboard.
+    return true;
   }
 
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  HTTPClient http;
-  http.setTimeout(12000);
-  if (!http.begin(client, COMMAND_RESULT_URL)) {
-    Serial.println("Command result: HTTP begin failed.");
-    return false;
-  }
-
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-API-Key", DEVICE_API_KEY);
+  const char* url = (source == SOURCE_LOCAL)
+                      ? LOCAL_COMMAND_RESULT_URL
+                      : CLOUD_COMMAND_RESULT_URL;
 
 #if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument doc;
@@ -466,68 +589,17 @@ bool sendCommandResultToDjango(int commandId, bool success, int hardwareSlot, co
   String payload;
   serializeJson(doc, payload);
 
-  const int httpCode = http.POST(payload);
-  const String response = http.getString();
-  http.end();
+  String response;
+  const int code = httpPostJson(
+    url, source == SOURCE_CLOUD, payload,
+    source == SOURCE_CLOUD ? 12000 : 5000, &response
+  );
 
-  Serial.print("POST command result ");
-  Serial.print(commandId);
-  Serial.print(" -> HTTP ");
-  Serial.print(httpCode);
+  Serial.print("Command result -> HTTP ");
+  Serial.print(code);
   Serial.print(" ");
   Serial.println(response);
-
-  return httpCode >= 200 && httpCode < 300;
-}
-
-bool sendEventToDjango(const String& status, int memberId) {
-  if (WiFi.status() != WL_CONNECTED) {
-    if (!connectWiFi()) {
-      Serial.println("Cannot send event: WiFi is offline.");
-      return false;
-    }
-  }
-
-  WiFiClientSecure client;
-  // Render serves a valid certificate. setInsecure() avoids needing to embed
-  // the CA bundle on the ESP32; traffic is still encrypted.
-  client.setInsecure();
-
-  HTTPClient http;
-  http.setTimeout(12000);
-  if (!http.begin(client, API_URL)) {
-    Serial.println("HTTP begin failed.");
-    return false;
-  }
-
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-API-Key", DEVICE_API_KEY);
-
-#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
-  JsonDocument doc;
-#else
-  StaticJsonDocument<256> doc;
-#endif
-
-  doc["device_id"] = DEVICE_ID;
-  doc["status"] = status;
-  doc["member_id"] = memberId;
-
-  String payload;
-  serializeJson(doc, payload);
-
-  const int httpCode = http.POST(payload);
-  const String response = http.getString();
-  http.end();
-
-  Serial.print("POST ");
-  Serial.print(status);
-  Serial.print(" -> HTTP ");
-  Serial.print(httpCode);
-  Serial.print(" ");
-  Serial.println(response);
-
-  return httpCode >= 200 && httpCode < 300;
+  return code >= 200 && code < 300;
 }
 
 // ==========================================
@@ -540,6 +612,8 @@ bool connectWiFi() {
   }
 
   showMessage("Connecting WiFi", "Please wait...");
+  WiFi.disconnect(true);
+  delay(100);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -567,16 +641,9 @@ bool connectWiFi() {
 }
 
 bool buttonPressed() {
-  if (digitalRead(ENROLL_BUTTON_PIN) != LOW) {
-    return false;
-  }
-
-  delay(40);  // debounce
-  if (digitalRead(ENROLL_BUTTON_PIN) != LOW) {
-    return false;
-  }
-
-  // Wait for release so one press triggers exactly one enrollment.
+  if (digitalRead(ENROLL_BUTTON_PIN) != LOW) return false;
+  delay(40);
+  if (digitalRead(ENROLL_BUTTON_PIN) != LOW) return false;
   const unsigned long start = millis();
   while (digitalRead(ENROLL_BUTTON_PIN) == LOW && millis() - start < 3000) {
     delay(20);
@@ -587,9 +654,7 @@ bool buttonPressed() {
 void waitForFingerRemoved(unsigned long timeoutMs) {
   const unsigned long start = millis();
   while (millis() - start < timeoutMs) {
-    if (finger.getImage() == FINGERPRINT_NOFINGER) {
-      return;
-    }
+    if (finger.getImage() == FINGERPRINT_NOFINGER) return;
     delay(80);
   }
 }

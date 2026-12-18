@@ -437,8 +437,11 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/devices/1/enroll/ `
   -Headers @{ Authorization = "Bearer <admin-access-token>" }
 ```
 
-The ESP32 firmware polls for commands while idle and runs the exact same
-two-step AS608 enrollment as the physical push button:
+The ESP32 firmware polls both the local backend and Render while idle and runs
+the exact same two-step AS608 enrollment as the physical push button. It also
+checks the sensor before enrolling, so a finger already stored in any slot is
+rejected instead of being enrolled twice. Results are reported back to the
+server that issued the command:
 
 ```powershell
 # Device claim (returns ENROLL once, then the command is DELIVERED)
@@ -456,8 +459,11 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/device/commands/result/
 
 The dashboard shows the command as queued, running, completed (with sensor
 slot), failed or expired. **Flash the updated `ESP32_Firmware/ESP32_Firmware.ino`**
-(and set `WIFI_SSID`, `WIFI_PASSWORD`, `DEVICE_API_KEY`) for the terminal to poll
-the queue; the physical button path remains unchanged and supported.
+with your real `WIFI_SSID`, `WIFI_PASSWORD` and `DEVICE_API_KEY` values for the
+terminal to poll the queue. The firmware posts every scan/enrollment result to
+**both** the local server and Render (when reachable), so both projects capture
+the same real-time data. The physical button path remains unchanged and
+supported.
 
 ---
 

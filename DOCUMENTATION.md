@@ -81,11 +81,14 @@ Person scans finger
 
 Admin triggers remote enrollment (button on Devices page, or physical GPIO button)
   └─ POST /api/devices/{id}/enroll/        (admin JWT, queues ENROLL command)
-  └─ device idle loop polls POST /api/device/commands/ every ~3s
+  └─ device idle loop polls POST /api/device/commands/ on LOCAL and RENDER every ~3s
        └─ server marks command DELIVERED (claimed once)
+       └─ LCD: "Remote enroll" / "Place finger"
+       └─ firmware rejects a finger already stored in any AS608 slot
        └─ firmware runs the same two-step AS608 enrollment as the push button
        └─ on success: POST /api/device/event/ status=ENROLLED slot=N
-       └─ POST /api/device/commands/result/ (COMPLETED with slot, or FAILED)
+            └─ event posted to BOTH local server and Render when reachable
+       └─ POST /api/device/commands/result/ on the issuing server (COMPLETED/FAILED)
        └─ dashboard polls device status and shows progress/result
 ```
 
