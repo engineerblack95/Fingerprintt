@@ -1,8 +1,19 @@
+from datetime import timedelta
+
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
 from members.models import Member
+
+
+def default_command_expiry():
+    """Expiry used when a command is created without an explicit deadline.
+
+    The API always supplies one; this keeps Django admin (and shell/import
+    paths) from creating a command with a NULL ``expires_at``.
+    """
+    return timezone.now() + timedelta(seconds=settings.DEVICE_COMMAND_TTL_SECONDS)
 
 
 class Device(models.Model):
@@ -83,7 +94,7 @@ class DeviceCommand(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
-    expires_at = models.DateTimeField()
+    expires_at = models.DateTimeField(default=default_command_expiry)
 
     class Meta:
         ordering = ["-created_at"]

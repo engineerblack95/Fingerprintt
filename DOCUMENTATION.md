@@ -520,6 +520,11 @@ Indexes: `is_online`, `last_seen_at`. Ordering: location, then device id.
 | `detail` | CharField(255) | device/result message |
 | `created_at` / `delivered_at` / `completed_at` / `expires_at` | DateTimeField | command lifecycle |
 
+`expires_at` defaults to now + `DEVICE_COMMAND_TTL_SECONDS` (180 seconds) so
+Django admin, shell and import paths can never create a command with a null
+deadline. On the admin add form the deadline is editable; afterwards it is
+read-only as part of the audit trail.
+
 Indexes: `(device, status)`, `expires_at`.
 
 ### `logs.EntryLog`

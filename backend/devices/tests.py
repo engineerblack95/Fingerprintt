@@ -1,13 +1,16 @@
 from datetime import timedelta
 
 from django.conf import settings
-from django.test import override_settings
+from django.contrib.admin.sites import AdminSite
+from django.test import RequestFactory, override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from accounts.models import User
 from members.models import Member
+
+from .admin import DeviceCommandAdmin
 
 from .models import Device, DeviceCommand
 
@@ -43,6 +46,21 @@ class RemoteEnrollmentTests(APITestCase):
             format="json",
             **self.device_headers,
         )
+
+    def test_command_created_without_expiry_gets_default_deadline(self):
+        command = DeviceCommand.objects.create(device=self.device)
+
+        self.assertIsNotNone(command.expires_at)
+        self.assertGreater(command.expires_at, timezone.now())
+
+    def test_admin_add_form_exposes_expiry_with_default(self):
+        model_admin = DeviceCommandAdmin(DeviceCommand, AdminSite())
+        request = RequestFactory().get("/admin/devices/devicecommand/add/")
+        request.user = self.admin
+        form = model_admin.get_form(request)()
+
+        self.assertIn("expires_at", form.fields)
+        self.assertIsNotNone(form.fields["expires_at"].initial)
 
     def test_admin_queues_command_then_device_polls_and_reports_result(self):
         client = self._admin_client()

@@ -21,6 +21,7 @@ class DeviceCommandAdmin(admin.ModelAdmin):
         "hardware_slot",
         "requested_by",
         "created_at",
+        "expires_at",
         "completed_at",
     )
     list_filter = ("command", "status")
@@ -31,3 +32,11 @@ class DeviceCommandAdmin(admin.ModelAdmin):
         "completed_at",
         "expires_at",
     )
+
+    def get_readonly_fields(self, request, obj=None):
+        # On add, let the administrator choose a deadline. The model default
+        # pre-fills a valid value when they leave it alone. Once saved, the
+        # deadline is part of the command's audit trail.
+        if obj is None:
+            return ("created_at", "delivered_at", "completed_at")
+        return super().get_readonly_fields(request, obj)
