@@ -6,12 +6,47 @@ from rest_framework import serializers
 from logs.models import EntryLog
 from members.models import Member
 
-from .models import Device
+from .models import Device, DeviceCommand
 from .utils import is_device_online
+
+
+class DeviceCommandSerializer(serializers.ModelSerializer):
+    status = serializers.SerializerMethodField()
+    status_display = serializers.SerializerMethodField()
+    command_display = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeviceCommand
+        fields = (
+            "id",
+            "command",
+            "command_display",
+            "status",
+            "status_display",
+            "hardware_slot",
+            "detail",
+            "created_at",
+            "delivered_at",
+            "completed_at",
+            "expires_at",
+        )
+        read_only_fields = fields
+
+    def get_status(self, obj: DeviceCommand) -> str:
+        return obj.effective_status()
+
+    def get_status_display(self, obj: DeviceCommand) -> str:
+        return dict(DeviceCommand.Status.choices).get(
+            obj.effective_status(), obj.effective_status()
+        )
+
+    def get_command_display(self, obj: DeviceCommand) -> str:
+        return obj.get_command_display()
 
 
 class DeviceSerializer(serializers.ModelSerializer):
     is_online = serializers.SerializerMethodField()
+    remote_enrollment = serializers.SerializerMethodField()
 
     class Meta:
         model = Device
@@ -21,6 +56,7 @@ class DeviceSerializer(serializers.ModelSerializer):
             "location_name",
             "is_online",
             "last_seen_at",
+            "remote_enrollment",
             "created_at",
             "updated_at",
         )
@@ -28,6 +64,47 @@ class DeviceSerializer(serializers.ModelSerializer):
 
     def get_is_online(self, obj: Device) -> bool:
         return is_device_online(obj)
+
+    def get_remote_enrollment(self, obj: Device):
+        prefetched = getattr(obj, "_prefetched_objects_cache", {}).get("commands")
+        latest = prefetched[0] if prefetched else (
+            None if prefetched is not None else obj.commands.first()
+        )
+        if latest is None:
+            return None
+        return DeviceCommandSerializer(latest, context=self.context).data
+
+
+class DeviceCommandPollSerializer(serializers.Serializer):
+    device_id = serializers.CharField(max_length=100)
+
+
+class DeviceCommandDeliverySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DeviceCommand
+        fields = ("id", "command", "created_at", "expires_at")
+        read_only_fields = fields
+
+
+class DeviceCommandResultSerializer(serializers.Serializer):
+    device_id = serializers.CharField(max_length=100)
+    command_id = serializers.IntegerField(min_value=1)
+    success = serializers.BooleanField()
+    hardware_slot = serializers.IntegerField(
+        min_value=1, max_value=127, required=False, allow_null=True
+    )
+    detail = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default=""
+    )
+
+    def validate(self, attrs):
+        if attrs["success"] and attrs.get("hardware_slot") is None:
+            raise serializers.ValidationError(
+                {"hardware_slot": "hardware_slot (1-127) is required when success is true."}
+            )
+        if not attrs["success"]:
+            attrs["hardware_slot"] = None
+        return attrs
 
 
 class DeviceEventSerializer(serializers.Serializer):

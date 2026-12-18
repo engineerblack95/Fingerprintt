@@ -2536,6 +2536,64 @@ p {
   color: var(--muted-light);
 }
 
+.enrollment-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.enrollment-status svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.enrollment-pending {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.enrollment-delivered {
+  background: var(--blue-soft);
+  border-color: var(--blue-border, #bfdbfe);
+  color: var(--blue-dark);
+}
+
+.enrollment-completed {
+  background: var(--green-soft);
+  border-color: var(--green-border, #bbf7d0);
+  color: var(--green-dark);
+}
+
+.enrollment-failed {
+  background: var(--red-soft);
+  border-color: var(--red-border, #fecaca);
+  color: var(--red-dark);
+}
+
+.enrollment-expired {
+  background: var(--surface-soft);
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.device-card-actions {
+  display: flex;
+  margin-top: 12px;
+}
+
+.device-enroll-btn {
+  width: 100%;
+  justify-content: center;
+}
+
 .device-skeleton {
   height: 252px;
   border-radius: 18px;

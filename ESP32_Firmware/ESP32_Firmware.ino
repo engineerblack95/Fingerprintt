@@ -11,9 +11,12 @@
  *
  * Behaviour:
  *   - Idle LCD: "Smart Entry System Ready"
- *   - Button press: find the next free AS608 slot (1-127), run the two-step
- *     enrollment, store locally, then POST status "ENROLLED" to Django.
+ *   - Button press OR dashboard command: find the next free AS608 slot
+ *     (1-127), run the two-step enrollment, store locally, then POST status
+ *     "ENROLLED" to Django.
  *   - Normal scan: local match -> POST "MEMBER"; no match -> POST "UNKNOWN".
+ *   - While idle, poll /api/device/commands/ for admin-triggered enrollment
+ *     when the physical button is unavailable.
  *
  * Required Arduino libraries:
  *   - Adafruit Fingerprint Sensor Library
@@ -36,8 +39,11 @@
 const char* WIFI_SSID = "YOUR_WIFI_NAME";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 const char* API_URL = "https://fingerprint-backend-7032.onrender.com/api/device/event/";
+const char* COMMAND_POLL_URL = "https://fingerprint-backend-7032.onrender.com/api/device/commands/";
+const char* COMMAND_RESULT_URL = "https://fingerprint-backend-7032.onrender.com/api/device/commands/result/";
 const char* DEVICE_API_KEY = "YOUR_DEVICE_API_KEY";
 const char* DEVICE_ID = "ESP32-01";
+const unsigned long COMMAND_POLL_INTERVAL_MS = 3000;
 
 // ==========================================
 // 2. PIN DEFINITIONS
@@ -112,14 +118,28 @@ void loop() {
 
   // Enrollment button has priority over normal scanning.
   if (buttonPressed()) {
-    startEnrollmentProcess();
+    startEnrollmentProcess(0);
     return;
   }
 
   // Poll for a finger. Only enter the scan flow when an image is captured so
-  // the idle LCD does not flicker.
+  // the idle LCD does not flicker. While no finger is present, poll Django for
+  // a dashboard-triggered enrollment command (backup for the physical button).
   uint8_t p = finger.getImage();
   if (p == FINGERPRINT_NOFINGER) {
+    static unsigned long lastCommandPoll = 0;
+    if (WiFi.status() == WL_CONNECTED &&
+        millis() - lastCommandPoll >= COMMAND_POLL_INTERVAL_MS) {
+      lastCommandPoll = millis();
+      const int commandId = pollEnrollmentCommand();
+      if (commandId > 0) {
+        showMessage("Remote enroll", "Starting...");
+        delay(300);
+        startEnrollmentProcess(commandId);
+        lastCommandPoll = millis();
+        return;
+      }
+    }
     delay(40);
     return;
   }
@@ -184,7 +204,7 @@ void processScan() {
 // ==========================================
 // 7. ENROLLMENT FLOW
 // ==========================================
-void startEnrollmentProcess() {
+void startEnrollmentProcess(int commandId) {
   ledsOff();
   digitalWrite(BLUE_LED, HIGH);
   showMessage("Finding slot...", "");
@@ -196,6 +216,9 @@ void startEnrollmentProcess() {
     digitalWrite(RED_LED, HIGH);
     beep(400, 800);
     showMessage("Memory full", "No free slot");
+    if (commandId > 0) {
+      sendCommandResultToDjango(commandId, false, 0, "No free fingerprint slot on the sensor.");
+    }
     delay(2500);
     digitalWrite(RED_LED, LOW);
     showIdleScreen();
@@ -209,7 +232,16 @@ void startEnrollmentProcess() {
 
   if (result == FINGERPRINT_OK) {
     showMessage("Syncing...", "Slot " + String(nextId));
-    const bool synced = sendEventToDjango("ENROLLED", nextId);
+    const bool logged = sendEventToDjango("ENROLLED", nextId);
+    const bool commandReported =
+      commandId <= 0 ||
+      sendCommandResultToDjango(
+        commandId,
+        true,
+        nextId,
+        "Fingerprint stored in sensor slot " + String(nextId) + "."
+      );
+    const bool synced = logged && commandReported;
 
     if (synced) {
       digitalWrite(BLUE_LED, LOW);
@@ -227,6 +259,9 @@ void startEnrollmentProcess() {
     ledsOff();
     waitForFingerRemoved(3000);
   } else {
+    if (commandId > 0) {
+      sendCommandResultToDjango(commandId, false, 0, "Enrollment did not complete on the device.");
+    }
     digitalWrite(BLUE_LED, LOW);
     digitalWrite(RED_LED, HIGH);
     beep(400, 800);
@@ -331,8 +366,120 @@ uint8_t enrollFingerprint(uint8_t id) {
 }
 
 // ==========================================
-// 8. DJANGO SYNC
+// 8. DJANGO SYNC & REMOTE COMMANDS
 // ==========================================
+int pollEnrollmentCommand() {
+  WiFiClientSecure client;
+  // Render serves a valid certificate. setInsecure() avoids needing to embed
+  // the CA bundle on the ESP32; traffic is still encrypted.
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setTimeout(2200);
+  if (!http.begin(client, COMMAND_POLL_URL)) {
+    Serial.println("Command poll: HTTP begin failed.");
+    return 0;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-API-Key", DEVICE_API_KEY);
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument requestDoc;
+#else
+  StaticJsonDocument<128> requestDoc;
+#endif
+  requestDoc["device_id"] = DEVICE_ID;
+
+  String payload;
+  serializeJson(requestDoc, payload);
+
+  const int httpCode = http.POST(payload);
+  const String response = http.getString();
+  http.end();
+
+  if (httpCode != 200) {
+    if (httpCode > 0) {
+      Serial.print("Command poll -> HTTP ");
+      Serial.println(httpCode);
+    }
+    return 0;
+  }
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument responseDoc;
+#else
+  StaticJsonDocument<384> responseDoc;
+#endif
+  if (deserializeJson(responseDoc, response)) {
+    Serial.println("Command poll: invalid JSON response.");
+    return 0;
+  }
+
+  JsonArray commands = responseDoc["commands"].as<JsonArray>();
+  for (JsonObject command : commands) {
+    const String name = command["command"] | "";
+    const int commandId = command["id"] | 0;
+    if (commandId > 0 && name == "ENROLL") {
+      Serial.print("Dashboard enrollment command id=");
+      Serial.println(commandId);
+      return commandId;
+    }
+  }
+  return 0;
+}
+
+bool sendCommandResultToDjango(int commandId, bool success, int hardwareSlot, const String& detail) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!connectWiFi()) {
+      Serial.println("Cannot report command result: WiFi is offline.");
+      return false;
+    }
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setTimeout(12000);
+  if (!http.begin(client, COMMAND_RESULT_URL)) {
+    Serial.println("Command result: HTTP begin failed.");
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-API-Key", DEVICE_API_KEY);
+
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<384> doc;
+#endif
+  doc["device_id"] = DEVICE_ID;
+  doc["command_id"] = commandId;
+  doc["success"] = success;
+  if (success) {
+    doc["hardware_slot"] = hardwareSlot;
+  }
+  doc["detail"] = detail;
+
+  String payload;
+  serializeJson(doc, payload);
+
+  const int httpCode = http.POST(payload);
+  const String response = http.getString();
+  http.end();
+
+  Serial.print("POST command result ");
+  Serial.print(commandId);
+  Serial.print(" -> HTTP ");
+  Serial.print(httpCode);
+  Serial.print(" ");
+  Serial.println(response);
+
+  return httpCode >= 200 && httpCode < 300;
+}
+
 bool sendEventToDjango(const String& status, int memberId) {
   if (WiFi.status() != WL_CONNECTED) {
     if (!connectWiFi()) {

@@ -361,6 +361,8 @@ X-Device-API-Key: <DEVICE_API_KEY>
 | `POST` | `/api/device/event/` | Report a local match result |
 | `GET` | `/api/device/templates/sync/?device_id=...` | Fetch templates updated since the last sync |
 | `POST` | `/api/device/heartbeat/` | Report that the terminal is alive |
+| `POST` | `/api/device/commands/` | Claim a queued dashboard enrollment command |
+| `POST` | `/api/device/commands/result/` | Report command success/failure and sensor slot |
 
 ### Event payload
 
@@ -423,6 +425,39 @@ Response (abridged):
 Only templates whose member is active are returned. `template_data` is the
 decrypted **template** (never an image), base64-encoded for transport. Add
 `&since=2026-11-01T00:00:00Z` for incremental syncs.
+
+### Remote hardware enrollment (dashboard button)
+
+An administrator signs in, opens **Devices**, and presses **Enroll fingerprint**
+on a terminal. This queues a short-lived `ENROLL` command (default 180 seconds):
+
+```powershell
+# Dashboard request (admin JWT)
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/devices/1/enroll/ `
+  -Headers @{ Authorization = "Bearer <admin-access-token>" }
+```
+
+The ESP32 firmware polls for commands while idle and runs the exact same
+two-step AS608 enrollment as the physical push button:
+
+```powershell
+# Device claim (returns ENROLL once, then the command is DELIVERED)
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/device/commands/ `
+  -Headers @{ "X-Device-API-Key" = $key } `
+  -ContentType "application/json" `
+  -Body (@{ device_id = "ESP32-01" } | ConvertTo-Json)
+
+# Device result (hardware_slot required on success)
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/device/commands/result/ `
+  -Headers @{ "X-Device-API-Key" = $key } `
+  -ContentType "application/json" `
+  -Body (@{ device_id = "ESP32-01"; command_id = 1; success = $true; hardware_slot = 4 } | ConvertTo-Json)
+```
+
+The dashboard shows the command as queued, running, completed (with sensor
+slot), failed or expired. **Flash the updated `ESP32_Firmware/ESP32_Firmware.ino`**
+(and set `WIFI_SSID`, `WIFI_PASSWORD`, `DEVICE_API_KEY`) for the terminal to poll
+the queue; the physical button path remains unchanged and supported.
 
 ---
 
@@ -495,6 +530,7 @@ location / { root /var/www/fingerprint/dist; try_files $uri /index.html; }
 | WebSocket closes with code `4401` | Missing/expired JWT in the `?token=` query string; sign in again. |
 | Device gets `401` | Wrong or missing `X-Device-API-Key`. |
 | Device gets `400 Unknown device_id` | Register it with `python manage.py create_device ...`. |
+| Devices page **Enroll fingerprint** button does nothing | Flash the updated firmware; older firmware does not poll `/api/device/commands/`. Ensure the device is online and the command has not expired (3 minutes). |
 
 ---
 

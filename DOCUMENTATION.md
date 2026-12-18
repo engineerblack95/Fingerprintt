@@ -78,6 +78,15 @@ Person scans finger
        └─ INSERT EntryLog
        └─ mark device online
        └─ on_commit: WebSocket broadcast + owner email
+
+Admin triggers remote enrollment (button on Devices page, or physical GPIO button)
+  └─ POST /api/devices/{id}/enroll/        (admin JWT, queues ENROLL command)
+  └─ device idle loop polls POST /api/device/commands/ every ~3s
+       └─ server marks command DELIVERED (claimed once)
+       └─ firmware runs the same two-step AS608 enrollment as the push button
+       └─ on success: POST /api/device/event/ status=ENROLLED slot=N
+       └─ POST /api/device/commands/result/ (COMPLETED with slot, or FAILED)
+       └─ dashboard polls device status and shows progress/result
 ```
 
 **Why edge matching?**
@@ -409,6 +418,10 @@ without a refresh; counters updated.
 **Devices**
 
 - Device cards with online/offline state, location, last seen and a search box.
+- Administrators can press **Enroll fingerprint** on a device card to trigger the
+  same two-step sensor enrollment as the physical button; the card shows queued,
+  in-progress, completed (sensor slot) or failed state. Regular accounts remain
+  read-only.
 - Online state is computed server-side from `last_seen_at` and
   `DEVICE_OFFLINE_AFTER_SECONDS`.
 
@@ -482,6 +495,21 @@ A member may have several templates (multiple fingers).
 | `created_at` / `updated_at` | DateTimeField | automatic |
 
 Indexes: `is_online`, `last_seen_at`. Ordering: location, then device id.
+
+### `devices.DeviceCommand`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | BigAutoField | PK |
+| `device` | FK → Device | `CASCADE`, related name `commands` |
+| `command` | CharField(20) | `ENROLL` |
+| `status` | CharField(10) | `PENDING` \| `DELIVERED` \| `COMPLETED` \| `FAILED` \| `EXPIRED` |
+| `requested_by` | FK → User | nullable admin who queued it |
+| `hardware_slot` | PositiveSmallIntegerField | nullable, reported sensor slot |
+| `detail` | CharField(255) | device/result message |
+| `created_at` / `delivered_at` / `completed_at` / `expires_at` | DateTimeField | command lifecycle |
+
+Indexes: `(device, status)`, `expires_at`.
 
 ### `logs.EntryLog`
 
@@ -774,6 +802,34 @@ Read-only, paginated. Supports `?search=` against location or device id.
 `is_online` is computed from `last_seen_at` and
 `DEVICE_OFFLINE_AFTER_SECONDS`; it is not a stale stored flag.
 
+#### `POST /api/devices/{id}/enroll/`
+
+Administrator only (staff/superuser). Queues a short-lived `ENROLL` command for
+the terminal and triggers the same two-step sensor enrollment as the physical
+button. Repeating the call while a command is pending/in progress returns the
+existing command (`200`); a new command returns `201`.
+
+```json
+{
+  "detail": "Remote enrollment armed. The device will start on its next poll - place the finger on the sensor twice.",
+  "command": {
+    "id": 7,
+    "command": "ENROLL",
+    "status": "PENDING",
+    "hardware_slot": null,
+    "detail": "",
+    "created_at": "2026-12-18T11:30:00+02:00",
+    "delivered_at": null,
+    "completed_at": null,
+    "expires_at": "2026-12-18T11:33:00+02:00"
+  }
+}
+```
+
+`GET /api/devices/` includes the latest `remote_enrollment` object (or `null`)
+so the dashboard can show `PENDING`, `DELIVERED`, `COMPLETED`, `FAILED` or
+`EXPIRED` and the enrolled sensor slot.
+
 ### 5.5 Device-facing API
 
 All three endpoints require `X-Device-API-Key`. Missing or wrong keys return
@@ -828,6 +884,40 @@ All three endpoints require `X-Device-API-Key`. Missing or wrong keys return
       "updated_at": "2026-11-07T09:29:00+02:00"
     }
   ]
+}
+```
+
+#### `POST /api/device/commands/`
+
+Called by the idle firmware to claim queued dashboard commands. It also marks
+the device online. A command is returned only once (`PENDING` → `DELIVERED`).
+
+```json
+{ "device_id": "ESP32-01" }
+```
+
+```json
+{
+  "device_id": "ESP32-01",
+  "server_time": "2026-12-18T11:30:03+02:00",
+  "commands": [
+    { "id": 7, "command": "ENROLL", "created_at": "...", "expires_at": "..." }
+  ]
+}
+```
+
+#### `POST /api/device/commands/result/`
+
+Reports the outcome of a claimed command. On success `hardware_slot` (1-127) is
+required. A failed enrollment clears the slot and records `detail`.
+
+```json
+{
+  "device_id": "ESP32-01",
+  "command_id": 7,
+  "success": true,
+  "hardware_slot": 4,
+  "detail": "Fingerprint stored in sensor slot 4."
 }
 ```
 
@@ -1104,6 +1194,7 @@ All backend configuration lives in `backend/.env`.
 | `JWT_REFRESH_DAYS` | `7` | Refresh token lifetime |
 | `DEVICE_API_KEY` | — (required) | Device shared secret |
 | `DEVICE_OFFLINE_AFTER_SECONDS` | `120` | Online threshold |
+| `DEVICE_COMMAND_TTL_SECONDS` | `180` | Lifetime of a dashboard enrollment command |
 | `TEMPLATE_ENCRYPTION_KEY` | — (required) | Fernet key |
 | `MAX_TEMPLATE_BYTES` | `65536` | Template size cap |
 | `MAX_PHOTO_BYTES` | `5242880` | Photo size cap |
@@ -1205,6 +1296,7 @@ python manage.py send_test_email
 | Password reset mail never arrives | Email transport broken (see above) | Fix the key; the endpoint deliberately returns the same generic response either way |
 | `npm.ps1 cannot be loaded` | PowerShell policy | Use `npm.cmd` |
 | Photos 404 | `/media` not served | Dev proxy or Nginx `/media/` |
+| Admin clicks **Enroll fingerprint** but device never reacts | Firmware is older than the remote-command polling code, device is offline, or command expired | Flash `ESP32_Firmware/ESP32_Firmware.ino`; check device last seen and retry within `DEVICE_COMMAND_TTL_SECONDS` (default 180 s) |
 | `Unknown device_id` | Device not registered | `create_device` |
 | `status must be VISITOR` | Role/status mismatch | Send the member's actual role |
 | Templates fail to decrypt | Key changed | Restore the original `TEMPLATE_ENCRYPTION_KEY` |

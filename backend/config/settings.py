@@ -41,7 +41,7 @@ def env_list(name: str, default: str = "") -> list[str]:
 # ---------------------------------------------------------------------------
 SECRET_KEY = env("DJANGO_SECRET_KEY")
 DEBUG = env_bool("DJANGO_DEBUG", False)
-ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,192.168.134.212")
 
 # Canonical deployment URLs. A leftover localhost value on Render would produce
 # reset links and email media URLs that only work on the developer's machine,
@@ -187,11 +187,6 @@ MEDIA_ROOT = BASE_DIR / "media"
 # ---------------------------------------------------------------------------
 # Media storage - Cloudinary when configured, local disk otherwise
 # ---------------------------------------------------------------------------
-# Render's filesystem is ephemeral, so member photos must live in an external
-# CDN. Set CLOUDINARY_URL=cloudinary://api_key:api_secret@cloud_name (in .env
-# and on Render) and every Member.photo is uploaded to Cloudinary and served
-# from its CDN instantly in the dashboard, emails and WebSocket payloads.
-# Locally the local filesystem is used when the variable is empty.
 CLOUDINARY_URL = env("CLOUDINARY_URL", "").strip()
 
 if CLOUDINARY_URL:
@@ -235,8 +230,6 @@ REST_FRAMEWORK = {
         ),
     ),
     "EXCEPTION_HANDLER": "config.exceptions.api_exception_handler",
-    # Scoped limits keep the public password-reset endpoints from being used to
-    # spam the owner's inbox or to brute-force reset tokens.
     "DEFAULT_THROTTLE_RATES": {
         "password_reset": env("PASSWORD_RESET_REQUEST_RATE", "5/hour"),
         "password_reset_confirm": env("PASSWORD_RESET_CONFIRM_RATE", "10/hour"),
@@ -244,8 +237,6 @@ REST_FRAMEWORK = {
     },
 }
 
-# Password reset links stay valid for one hour by default. Tokens are also
-# single-use: Django invalidates them as soon as the password changes.
 PASSWORD_RESET_TIMEOUT = int(env("PASSWORD_RESET_TIMEOUT_SECONDS", "3600"))
 
 SIMPLE_JWT = {
@@ -295,34 +286,15 @@ CORS_ALLOW_HEADERS = [
     "x-device-api-key",
 ]
 
-# Added your Render backend URL to the default trusted origins
 CSRF_TRUSTED_ORIGINS = env_list(
-    "CSRF_TRUSTED_ORIGINS", 
+    "CSRF_TRUSTED_ORIGINS",
     "http://localhost:5173,http://127.0.0.1:5173,https://fingerprint-backend-7032.onrender.com"
 )
 
 # ---------------------------------------------------------------------------
 # Email
 # ---------------------------------------------------------------------------
-# Brevo (Sendinblue) SMTP relay is the production transport - it is not blocked
-# on Render and delivers straight to the owner's inbox:
-#     EMAIL_HOST=smtp-relay.brevo.com
-#     EMAIL_PORT=587
-#     EMAIL_USE_TLS=True
-#     EMAIL_HOST_USER=<your Brevo login email or SMTP key id>
-#     EMAIL_HOST_PASSWORD=<your Brevo SMTP key>
-# DEFAULT_FROM_EMAIL must be a sender verified in the Brevo dashboard.
-# Development keeps the console backend when EMAIL_BACKEND is not set.
-# Brevo (v3) API key. When present the notifications.brevo_api backend sends a
-# signed HTTPS POST instead of an SMTP session - the most reliable transport on
-# Render. Obtain it at https://app.brevo.com/settings/keys/api
 def _clean_secret(name: str, default: str = "") -> str:
-    """Read a secret while removing copy/paste damage.
-
-    Render environment values are often pasted with surrounding quotes, a
-    trailing newline, a BOM or stray spaces. All of these produce the same
-    misleading ``401 Key not found`` response from Brevo, so normalise them.
-    """
     raw = env(name, default) or ""
     raw = raw.replace("\ufeff", "").replace("\u200b", "")
     raw = "".join(raw.split())
@@ -331,10 +303,6 @@ def _clean_secret(name: str, default: str = "") -> str:
 
 BREVO_API_KEY = _clean_secret("BREVO_API_KEY")
 
-# A deployment that has a Brevo key must never silently fall back to the
-# console backend (which prints emails to the server log instead of sending
-# them). The Brevo API backend therefore becomes the default whenever a key is
-# configured; an explicit EMAIL_BACKEND always wins.
 _DEFAULT_EMAIL_BACKEND = (
     "notifications.brevo_api.BrevoAPIEmailBackend"
     if BREVO_API_KEY
@@ -354,15 +322,11 @@ DEFAULT_FROM_EMAIL = env(
     "DEFAULT_FROM_EMAIL", "Fingerprint Access <noreply@example.com>"
 )
 OWNER_EMAIL = env("OWNER_EMAIL", "")
-# A deployment that only sets OWNER_EMAIL still gets a usable, verified sender
-# instead of the inert example.com placeholder.
 if (
     not DEFAULT_FROM_EMAIL
     or "example.com" in DEFAULT_FROM_EMAIL.lower()
 ) and OWNER_EMAIL:
     DEFAULT_FROM_EMAIL = f"Fingerprint Access <{OWNER_EMAIL}>"
-# Only events at most this old trigger an owner alert. Importing or back-filling
-# history must never flood the inbox; live device events are always within it.
 EMAIL_MAX_EVENT_AGE_MINUTES = int(env("EMAIL_MAX_EVENT_AGE_MINUTES", "15"))
 
 # ---------------------------------------------------------------------------
@@ -383,6 +347,9 @@ if not TEMPLATE_ENCRYPTION_KEY:
     )
 
 DEVICE_OFFLINE_AFTER_SECONDS = int(env("DEVICE_OFFLINE_AFTER_SECONDS", "120"))
+# Remote commands (dashboard-triggered fingerprint enrollment) expire if the
+# terminal does not pick them up and finish within this window.
+DEVICE_COMMAND_TTL_SECONDS = int(env("DEVICE_COMMAND_TTL_SECONDS", "180"))
 MAX_TEMPLATE_BYTES = int(env("MAX_TEMPLATE_BYTES", str(64 * 1024)))
 MAX_PHOTO_BYTES = int(env("MAX_PHOTO_BYTES", str(5 * 1024 * 1024)))
 
@@ -393,7 +360,6 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "same-origin"
 X_FRAME_OPTIONS = "DENY"
 
-# 🔥 ADDED THIS: Tells Django to trust Render's proxy for HTTPS
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 if not DEBUG:

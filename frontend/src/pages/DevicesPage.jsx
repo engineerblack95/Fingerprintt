@@ -1,16 +1,50 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, Router, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
+import {
+  Fingerprint,
+  RefreshCw,
+  Router,
+  ShieldCheck,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 
 import { devicesApi, getErrorMessage } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { formatDateTime, timeAgo } from '../utils/format';
 import { PageHeader } from '../components/PageHeader';
 import { StatCard } from '../components/StatCard';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { EmptyState } from '../components/EmptyState';
-import { Skeleton } from '../components/Loader';
+import { Skeleton, Spinner } from '../components/Loader';
 
-function DeviceCard({ device }) {
+const ACTIVE_ENROLLMENT_STATUSES = new Set(['PENDING', 'DELIVERED']);
+
+function enrollmentMessage(command) {
+  if (!command) return '';
+  switch (command.status) {
+    case 'PENDING':
+      return 'Remote enrollment queued — waiting for the device to poll.';
+    case 'DELIVERED':
+      return 'Enrollment running — place the registered finger on the sensor twice.';
+    case 'COMPLETED':
+      return command.hardware_slot
+        ? `Last remote enrollment completed in sensor slot ${command.hardware_slot}.`
+        : 'Last remote enrollment completed.';
+    case 'FAILED':
+      return command.detail || 'Last remote enrollment failed. You can try again.';
+    case 'EXPIRED':
+      return 'Last remote enrollment expired before the device finished.';
+    default:
+      return command.detail || 'Remote enrollment status updated.';
+  }
+}
+
+function DeviceCard({ device, canManage, onEnroll, enrolling }) {
   const online = device.is_online;
+  const enrollment = device.remote_enrollment;
+  const enrollmentActive = ACTIVE_ENROLLMENT_STATUSES.has(enrollment?.status);
+
   return (
     <article className={`device-card ${online ? 'device-online' : 'device-offline'}`}>
       <div className="device-card-top">
@@ -35,6 +69,41 @@ function DeviceCard({ device }) {
         </div>
       </div>
 
+      {enrollment ? (
+        <div
+          className={`enrollment-status enrollment-${String(enrollment.status).toLowerCase()}`}
+          role="status"
+        >
+          {enrollmentActive ? <Spinner size={14} /> : <Fingerprint size={14} />}
+          <span>{enrollmentMessage(enrollment)}</span>
+        </div>
+      ) : null}
+
+      {canManage ? (
+        <div className="device-card-actions">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm device-enroll-btn"
+            onClick={() => onEnroll(device)}
+            disabled={enrolling || enrollmentActive}
+            title={
+              online
+                ? 'Triggers the same fingerprint enrollment as the device button. Place the finger on the sensor twice.'
+                : 'The device is offline; the command will run when it reconnects before it expires.'
+            }
+          >
+            {enrolling ? <Spinner size={14} /> : <Fingerprint size={15} />}
+            {enrolling
+              ? 'Arming…'
+              : enrollmentActive
+                ? enrollment.status === 'DELIVERED'
+                  ? 'Enrollment running'
+                  : 'Command queued'
+                : 'Enroll fingerprint'}
+          </button>
+        </div>
+      ) : null}
+
       <div className="device-card-foot">
         {online ? <Wifi size={14} /> : <WifiOff size={14} />}
         {online ? 'Heartbeat received' : 'Waiting for heartbeat'}
@@ -44,32 +113,71 @@ function DeviceCard({ device }) {
 }
 
 export function DevicesPage() {
+  const { user } = useAuth();
+  const toast = useToast();
+  const isAdmin = Boolean(user?.is_staff || user?.is_superuser);
   const [devices, setDevices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
+  const [enrollingId, setEnrollingId] = useState(null);
   const requestIdRef = useRef(0);
 
-  const loadDevices = useCallback(async () => {
+  const loadDevices = useCallback(async ({ silent = false } = {}) => {
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
-    setLoading(true);
-    setError('');
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const { data } = await devicesApi.list({ page_size: 100 });
       if (requestId !== requestIdRef.current) return;
       setDevices(data.results || data);
+      if (silent) setError('');
     } catch (loadError) {
       if (requestId !== requestIdRef.current) return;
       setError(getErrorMessage(loadError, 'Could not load devices.'));
     } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
+      if (requestId === requestIdRef.current && !silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     loadDevices();
   }, [loadDevices, refreshKey]);
+
+  const hasActiveEnrollment = devices.some((device) =>
+    ACTIVE_ENROLLMENT_STATUSES.has(device.remote_enrollment?.status),
+  );
+
+  useEffect(() => {
+    if (!hasActiveEnrollment) return undefined;
+    const timer = window.setInterval(() => {
+      loadDevices({ silent: true });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveEnrollment, loadDevices]);
+
+  const handleEnroll = async (device) => {
+    setEnrollingId(device.id);
+    try {
+      const { data } = await devicesApi.enroll(device.id);
+      toast.success(data.detail || 'Remote enrollment command queued.');
+      if (data.command) {
+        setDevices((current) =>
+          current.map((item) =>
+            item.id === device.id ? { ...item, remote_enrollment: data.command } : item,
+          ),
+        );
+      }
+      loadDevices({ silent: true });
+    } catch (enrollError) {
+      toast.error(getErrorMessage(enrollError, 'Could not queue remote enrollment.'));
+    } finally {
+      setEnrollingId(null);
+    }
+  };
 
   const online = devices.filter((device) => device.is_online).length;
   const offline = devices.length - online;
@@ -79,16 +187,23 @@ export function DevicesPage() {
       <PageHeader
         eyebrow="Hardware"
         title="Devices"
-        subtitle="Fingerprint terminals reporting heartbeats to this server."
+        subtitle="Fingerprint terminals reporting heartbeats and receiving remote enrollment commands."
         actions={
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setRefreshKey((current) => current + 1)}
-            disabled={loading}
-          >
-            <RefreshCw size={15} className={loading ? 'spin' : ''} /> Refresh
-          </button>
+          <div className="head-actions">
+            {!isAdmin ? (
+              <span className="access-pill">
+                <ShieldCheck size={14} /> View only
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setRefreshKey((current) => current + 1)}
+              disabled={loading}
+            >
+              <RefreshCw size={15} className={loading ? 'spin' : ''} /> Refresh
+            </button>
+          </div>
         }
       />
 
@@ -130,7 +245,13 @@ export function DevicesPage() {
       ) : devices.length ? (
         <div className="devices-grid">
           {devices.map((device) => (
-            <DeviceCard key={device.id} device={device} />
+            <DeviceCard
+              key={device.id}
+              device={device}
+              canManage={isAdmin}
+              onEnroll={handleEnroll}
+              enrolling={enrollingId === device.id}
+            />
           ))}
         </div>
       ) : (
@@ -146,8 +267,9 @@ export function DevicesPage() {
       <div className="info-strip">
         <ShieldCheck size={16} />
         <span>
-          Devices authenticate with an API key and send only match results. Fingerprint templates
-          are fetched over the authenticated sync endpoint and stored encrypted at rest.
+          Devices authenticate with an API key and send only match results. Administrators can
+          trigger the same two-step enrollment as the physical button from any device card above
+          when the terminal's push button is unavailable.
         </span>
       </div>
     </div>

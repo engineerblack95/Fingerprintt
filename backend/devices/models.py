@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -26,3 +27,68 @@ class Device(models.Model):
         self.is_online = True
         self.last_seen_at = timezone.now()
         self.save(update_fields=["is_online", "last_seen_at", "updated_at"])
+
+
+class DeviceCommand(models.Model):
+    """A short-lived instruction queued for a terminal's next poll.
+
+    The ESP32 polls for pending commands when idle. ``ENROLL`` triggers the
+    same two-step sensor enrollment as the physical button, so an administrator
+    can enroll a fingerprint from the dashboard even when that button fails.
+    """
+
+    class Command(models.TextChoices):
+        ENROLL = "ENROLL", "Enroll fingerprint"
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Waiting for device"
+        DELIVERED = "DELIVERED", "Enrollment started"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+        EXPIRED = "EXPIRED", "Expired"
+
+    ACTIVE_STATUSES = (Status.PENDING, Status.DELIVERED)
+    FINISHED_STATUSES = (Status.COMPLETED, Status.FAILED, Status.EXPIRED)
+
+    device = models.ForeignKey(
+        Device, on_delete=models.CASCADE, related_name="commands"
+    )
+    command = models.CharField(
+        max_length=20, choices=Command.choices, default=Command.ENROLL
+    )
+    status = models.CharField(
+        max_length=10, choices=Status.choices, default=Status.PENDING
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="device_commands",
+    )
+    hardware_slot = models.PositiveSmallIntegerField(null=True, blank=True)
+    detail = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["device", "status"]),
+            models.Index(fields=["expires_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return (
+            f"{self.get_command_display()} for {self.device.device_id} "
+            f"({self.effective_status()})"
+        )
+
+    def effective_status(self, now=None) -> str:
+        """Report an unfinished command as EXPIRED once its TTL has passed."""
+        now = now or timezone.now()
+        if self.status in self.ACTIVE_STATUSES and self.expires_at <= now:
+            return self.Status.EXPIRED
+        return self.status
