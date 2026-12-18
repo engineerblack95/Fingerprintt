@@ -24,15 +24,42 @@ def health(request):
     """
     commit = (settings.GIT_COMMIT or "")[:7] or "dev"
     backend = settings.EMAIL_BACKEND or ""
+    email_key_fingerprint = "missing"
+    email_key_source = "missing"
     if "brevo_api" in backend:
         try:
-            from notifications.credentials import get_brevo_api_key
+            from notifications.credentials import (
+                get_brevo_api_key,
+                get_stored_api_key,
+            )
+            from notifications.diagnostics import key_fingerprint
 
-            email_configured = bool(get_brevo_api_key())
+            key = get_brevo_api_key()
+            email_configured = bool(key)
+            email_key_fingerprint = key_fingerprint(key)
+            email_key_source = (
+                "database"
+                if get_stored_api_key()
+                else "environment" if key else "missing"
+            )
         except Exception:  # noqa: BLE001 - health must never fail on DB issues
             email_configured = bool(settings.BREVO_API_KEY)
+            email_key_source = "environment" if email_configured else "missing"
     else:
         email_configured = not backend.endswith("console.EmailBackend")
+
+    try:
+        from django.db import connection
+
+        from devices.models import DeviceCommand
+
+        remote_enrollment_ready = (
+            DeviceCommand._meta.db_table
+            in connection.introspection.table_names()
+        )
+    except Exception:  # noqa: BLE001 - health must never fail on DB issues
+        remote_enrollment_ready = False
+
     return JsonResponse(
         {
             "status": "ok",
@@ -40,6 +67,9 @@ def health(request):
             "branch": settings.GIT_BRANCH or "local",
             "email_backend": backend.rsplit(".", 1)[-1],
             "email_configured": email_configured,
+            "email_key_fingerprint": email_key_fingerprint,
+            "email_key_source": email_key_source,
+            "remote_enrollment_ready": remote_enrollment_ready,
             "frontend_url": settings.FRONTEND_URL,
         }
     )

@@ -1024,7 +1024,7 @@ endpoints answer the same question over HTTP:
 | `POST` | `/api/notifications/key/` | Validate and install a replacement Brevo key (stored encrypted, overrides the environment value) |
 | `DELETE` | `/api/notifications/key/` | Remove the stored override and fall back to `BREVO_API_KEY` |
 | `POST` | `/api/notifications/test/` | Deliver a real test message to `OWNER_EMAIL` |
-| `GET` | `/api/health/` | Public liveness probe: deployed commit, email backend and readiness |
+| `GET` | `/api/health/` | Public liveness probe: deployed commit, email backend/readiness/key fingerprint, remote-enrollment schema readiness |
 
 A `401 {"message":"Key not found"}` from Brevo means the deployed
 `BREVO_API_KEY` is invalid, revoked, or was pasted with surrounding quotes or a
