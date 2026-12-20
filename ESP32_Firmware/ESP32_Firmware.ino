@@ -53,15 +53,16 @@
 const char* WIFI_SSID = "Infinix SMART 9";
 const char* WIFI_PASSWORD = "Black9999";
 
-// Local Django backend (PC IP)
-const char* LOCAL_API_URL = "http://192.168.134.212:8000/api/device/event/";
+// Local Django backend (PC IP). Use your PC's current Wi-Fi IPv4 address.
+// If this IP changes, update these URLs and re-flash the ESP32.
+const char* LOCAL_API_URL = "http://192.168.251.212:8000/api/device/event/";
 
 // Online Render backend
 const char* CLOUD_API_URL  = "https://fingerprint-backend-7032.onrender.com/api/device/event/";
 
 // Remote enrollment command endpoints (local + cloud)
-const char* LOCAL_COMMAND_POLL_URL   = "http://192.168.134.212:8000/api/device/commands/";
-const char* LOCAL_COMMAND_RESULT_URL = "http://192.168.134.212:8000/api/device/commands/result/";
+const char* LOCAL_COMMAND_POLL_URL   = "http://192.168.251.212:8000/api/device/commands/";
+const char* LOCAL_COMMAND_RESULT_URL = "http://192.168.251.212:8000/api/device/commands/result/";
 const char* CLOUD_COMMAND_POLL_URL   = "https://fingerprint-backend-7032.onrender.com/api/device/commands/";
 const char* CLOUD_COMMAND_RESULT_URL = "https://fingerprint-backend-7032.onrender.com/api/device/commands/result/";
 
@@ -314,24 +315,54 @@ void startEnrollmentProcess(int commandId, int commandSource) {
 
     // Post to local AND cloud so both projects capture the enrollment.
     const bool synced = sendEventToDjango("ENROLLED", nextId, nextId);
-    const bool commandReported = sendCommandResult(
-      commandSource,
-      commandId,
-      true,
-      nextId,
-      "Fingerprint stored in sensor slot " + String(nextId) + "."
-    );
 
-    if (synced && commandReported) {
-      digitalWrite(BLUE_LED, LOW);
-      digitalWrite(GREEN_LED, HIGH);
-      beep(1800, 350);
-      showMessage("Enrolled OK!", "Cloud synced");
+    if (synced) {
+      const bool commandReported = sendCommandResult(
+        commandSource,
+        commandId,
+        true,
+        nextId,
+        "Fingerprint stored in sensor slot " + String(nextId) + "."
+      );
+
+      if (commandReported) {
+        digitalWrite(BLUE_LED, LOW);
+        digitalWrite(GREEN_LED, HIGH);
+        beep(1800, 350);
+        showMessage("Enrolled OK!", "Cloud synced");
+      } else {
+        // The fingerprint is stored and the server recorded it, but the
+        // command result could not be sent back to the source server.
+        digitalWrite(BLUE_LED, LOW);
+        digitalWrite(RED_LED, HIGH);
+        beep(500, 500);
+        showMessage("Enrolled OK!", "Result failed");
+      }
     } else {
+      // Do not leave an orphan fingerprint in the sensor when no server
+      // recorded it. Free the slot so it can be enrolled again.
+      const uint8_t deleteResult = finger.deleteModel((uint8_t)nextId);
+      Serial.print("Sync failed, delete slot ");
+      Serial.print(nextId);
+      Serial.print(" -> ");
+      Serial.println(deleteResult == FINGERPRINT_OK ? "deleted" : "delete failed");
+
+      sendCommandResult(
+        commandSource,
+        commandId,
+        false,
+        0,
+        "Fingerprint captured but not saved to server. Slot was freed; try again."
+      );
+
       digitalWrite(BLUE_LED, LOW);
       digitalWrite(RED_LED, HIGH);
-      beep(500, 500);
-      showMessage("Enrolled OK!", "Sync failed");
+      beep(400, 800);
+      if (deleteResult == FINGERPRINT_OK) {
+        showMessage("Enroll failed", "Slot freed");
+      } else {
+        showMessage("Enroll failed", "Slot " + String(nextId) + " used");
+      }
     }
 
     delay(2500);
