@@ -75,7 +75,26 @@ def health(request):
     )
 
 
+@never_cache
+def root(request):
+    """Friendly landing response for the deployed backend root URL.
+
+    The API itself lives under ``/api/``; returning a small JSON document keeps
+    ``https://<backend-host>/`` from showing Django's default 404 page when
+    someone checks whether the service is alive.
+    """
+    return JsonResponse(
+        {
+            "service": "Fingerprint Access Control API",
+            "status": "ok",
+            "health": "/api/health/",
+            "admin": "/admin/",
+        }
+    )
+
+
 urlpatterns = [
+    path("", root, name="root"),
     path("api/health/", health, name="health"),
     path(
         "api/notifications/status/",
