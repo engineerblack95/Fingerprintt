@@ -135,6 +135,11 @@ ASGI_APPLICATION = "config.asgi.application"
 # ---------------------------------------------------------------------------
 # Database - PostgreSQL only
 # ---------------------------------------------------------------------------
+# Persistent connections are opt-in. With ASGI/Daphne the sync ORM worker
+# threads stay alive between requests, and a non-zero conn_max_age lets each
+# idle thread keep a PostgreSQL session open until max_connections is exhausted
+# ("too many clients already"). Prefer 0 unless a pooler (e.g. PgBouncer) or
+# explicitly sized deployment is in use.
 DATABASES = {
     "default": dj_database_url.config(
         default=(
@@ -142,7 +147,8 @@ DATABASES = {
             f"@{env('DB_HOST', 'localhost')}:{env('DB_PORT', '5432')}"
             f"/{env('DB_NAME', 'fingerprint_db')}"
         ),
-        conn_max_age=int(env("DB_CONN_MAX_AGE", "60")),
+        conn_max_age=int(env("DB_CONN_MAX_AGE", "0")),
+        conn_health_checks=True,
     )
 }
 

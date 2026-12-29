@@ -1477,7 +1477,7 @@ All backend configuration lives in `backend/.env`.
 | `DB_USER` | `postgres` | PostgreSQL user |
 | `DB_PASSWORD` | — (required) | PostgreSQL password |
 | `DB_HOST` / `DB_PORT` | `localhost` / `5432` | PostgreSQL address |
-| `DB_CONN_MAX_AGE` | `60` | Persistent connections (seconds) |
+| `DB_CONN_MAX_AGE` | `0` | Persistent DB connections (seconds). Keep `0` for local/Daphne or without a connection pooler to avoid PostgreSQL "too many clients already" errors; only raise with PgBouncer or a sized pool |
 | `OWNER_USERNAME` | `Engineer` | Bootstrap owner username |
 | `OWNER_EMAIL` | — | Owner email and alert recipient |
 | `OWNER_PASSWORD` | — | Bootstrap owner password |
@@ -1615,6 +1615,7 @@ python manage.py send_test_email
 | Live confirmation card does not appear | No events exist yet, or the user dismissed it and no newer event has arrived | The card is seeded from the newest log row on load and replaced immediately by live WebSocket events; click Refresh to restore the latest event |
 | Audit date filter returns nothing | Was previously excluding the selected \"To date\" day | Fixed: date-only bounds now include the whole day; update/redeploy the backend and use `Reset filters` |
 | Reports PDF truncated | More than 3,000 matching rows | Narrow the filters or use CSV for the full history |
+| `FATAL: sorry, too many clients already` | PostgreSQL `max_connections` reached, usually from persistent `DB_CONN_MAX_AGE` connections held by idle dev-server/ASGI worker threads or stray processes | Set `DB_CONN_MAX_AGE=0` (now the default), restart the local Django server, and terminate idle sessions (`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'fingerprint_db' AND pid <> pg_backend_pid();`). Only raise `DB_CONN_MAX_AGE` when using PgBouncer or a sized pool |
 
 ---
 

@@ -480,6 +480,13 @@ supported.
 
 ---
 
+### Local PostgreSQL connection limit
+If the local backend shows `FATAL: sorry, too many clients already`, leave
+`DB_CONN_MAX_AGE=0` in `backend/.env` (the default), restart the local Django
+server, and close idle PostgreSQL sessions. The backend now defaults to
+non-persistent database connections and enables connection health checks so
+dev-server/ASGI worker threads cannot exhaust PostgreSQL's connection limit.
+
 ## Slot registry, audit trail, confirmation popups and reports
 
 These features are built on new migrations. Run them after pulling:
