@@ -22,6 +22,7 @@ original specification, then provides a full technical reference.
 12. [Verification checklist](#12-verification-checklist)
 13. [Troubleshooting](#13-troubleshooting)
 14. [Production checklist](#14-production-checklist)
+15. [Slot registry, audit trail, confirmation popups and reports](#15-slot-registry-audit-trail-confirmation-popups-and-reports)
 
 ---
 
@@ -479,6 +480,25 @@ Used only for dashboard/admin login. Passwords are hashed with Argon2id.
 Indexes: `(role, is_active)`, `email`, `full_name`, `hardware_slot`.
 Ordering: newest first.
 
+### `members.FingerprintSlot`
+
+Authoritative database registry of AS608 sensor slot occupancy (1–127). It is
+kept in sync with `Member.hardware_slot` and device enrollment events.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `slot_number` | PositiveSmallIntegerField | PK, 1–127 |
+| `status` | CharField(10) | `OCCUPIED` \| `RESERVED` |
+| `member` | OneToOneField → Member | nullable; `SET_NULL`; one slot per person |
+| `device` | FK → Device | nullable; device that reported the enrollment |
+| `command` | FK → DeviceCommand | nullable; remote command that reserved/claimed it |
+| `source` | CharField(20) | `PHYSICAL_BUTTON`, `REMOTE_DASHBOARD`, `MANUAL_ASSIGNMENT`, `HISTORICAL_IMPORT`, `API` |
+| `enrolled_at` / `updated_at` | DateTimeField | enrollment/update time |
+
+Migration `members.0004_backfill_fingerprint_slots` backfills existing
+`Member.hardware_slot` values and historical `ENROLLED` event slots. Deleting a
+member releases their registry row.
+
 ### `members.FingerprintTemplate`
 
 | Field | Type | Notes |
@@ -516,6 +536,7 @@ Indexes: `is_online`, `last_seen_at`. Ordering: location, then device id.
 | `status` | CharField(10) | `PENDING` \| `DELIVERED` \| `COMPLETED` \| `FAILED` \| `EXPIRED` |
 | `requested_by` | FK → User | nullable admin who queued it |
 | `member` | FK → Member | nullable person selected for slot assignment |
+| `target_slot` | PositiveSmallIntegerField | nullable, explicit slot reserved before enrollment |
 | `hardware_slot` | PositiveSmallIntegerField | nullable, reported sensor slot |
 | `detail` | CharField(255) | device/result message |
 | `created_at` / `delivered_at` / `completed_at` / `expires_at` | DateTimeField | command lifecycle |
@@ -532,26 +553,56 @@ Indexes: `(device, status)`, `expires_at`.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `id` | BigAutoField | PK |
-| `member` | FK → Member | `SET_NULL`, nullable = UNKNOWN |
+| `member` | FK → Member | `SET_NULL`, nullable = UNKNOWN/ENROLLED |
+| `member_name` / `member_username` / `member_role` | CharField | durable snapshot of the person at event time |
 | `device` | FK → Device | `PROTECT` (history cannot lose its origin) |
-| `status` | CharField(10) | `MEMBER` \| `VISITOR` \| `UNKNOWN` |
+| `status` | CharField(10) | `MEMBER` \| `VISITOR` \| `UNKNOWN` \| `ENROLLED` |
+| `hardware_slot` | PositiveSmallIntegerField | nullable; AS608 slot matched/enrolled |
 | `timestamp` | DateTimeField | indexed, defaults to now |
 | `synced_from_device` | BooleanField | true for buffered/replayed events |
+| `notification_sent_at` | DateTimeField | nullable; owner alert delivery time |
 | `created_at` | DateTimeField | server receipt time |
 
 Indexes: `(status, timestamp)`, `(device, timestamp)`,
 `(member, timestamp)`.
 Constraint `entrylog_member_matches_status` keeps status and member consistent.
 
+### `audit.AuditLog`
+
+Immutable compliance record (`backend/audit/models.py`). Rows can only be
+created through `audit.services.record_audit()`, which never raises into the
+business flow.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `timestamp` | DateTimeField | indexed, UTC; serialized with timezone offset |
+| `actor_type` | CharField(10) | `USER` \| `DEVICE` \| `SYSTEM` |
+| `actor_user` | FK → User | nullable (`SET_NULL`); never a `DevicePrincipal` |
+| `actor_label` | CharField(150) | username, device id or system label snapshot |
+| `action` | CharField(32) | `CREATE`, `UPDATE`, `DELETE`, `LOGIN`, `LOGIN_FAILED`, `REGISTER`, `PASSWORD_RESET`, `GRANT`, `DENY`, `ENROLL_QUEUE`, `ENROLL_START`, `ENROLL_SUCCESS`, `ENROLL_FAIL`, `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `COMMAND_CLAIM`, `COMMAND_RESULT`, `SETTING_CHANGE` |
+| `target_type` | CharField(24) | `MEMBER`, `FINGERPRINT_SLOT`, `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM` |
+| `target_id` / `target_label` | CharField | target identifier/label snapshot |
+| `outcome` | CharField(12) | `SUCCESS` \| `FAILURE` \| `DENIED` \| `ERROR` |
+| `source_ip` | CharField(64) | best-effort client IP (proxy-aware) |
+| `source_device_id` | CharField(100) | device id for device API actions |
+| `source_channel` | CharField(20) | `WEB_DASHBOARD`, `DEVICE_API`, `DJANGO_ADMIN`, `SYSTEM`, `API` |
+| `old_value` / `new_value` | JSONField | nullable before/after snapshots |
+| `reason` | CharField(500) | human-readable context |
+| `metadata` | JSONField | nullable extra structured context |
+
+Indexes: `(action, outcome)`, `(actor_type, timestamp)`,
+`(target_type, target_id)`, `(source_channel, timestamp)`. Django admin exposes
+the log read-only with add/change/delete disabled.
+
 ### Entity relationships
 
 ```
-User (owner)                     Device
-                                   │ 1
-                                   │
-Member 1 ──── n FingerprintTemplate│
-   │ 1                             │ n
-   └──────── n EntryLog ───────────┘
+User (owner) ──< AuditLog >── Device / System actors
+                                    │ 1
+Member 1 ── 1 FingerprintSlot       │
+   │ 1       n DeviceCommand        │ n
+   ├──── n FingerprintTemplate      │
+   └──────── n EntryLog ────────────┘
                 (member nullable)
 ```
 
@@ -642,6 +693,35 @@ Returns the same `user` object. Requires a bearer token.
 | `DELETE` | `/api/members/{id}/` | Delete (cascades templates) |
 | `POST` | `/api/members/{id}/enroll/` | Queue/upload template |
 | `GET` | `/api/members/{id}/fingerprints/` | Template counts |
+| `GET` | `/api/fingerprint-slots/` | Full 1–127 slot map with status/owner |
+
+**Slot uniqueness**
+
+`hardware_slot` is unique across people and the `FingerprintSlot` registry.
+Assigning a taken slot returns `400` with an error such as
+`Slot 3 is already taken by Alice Two. Choose another free slot or clear that
+person's slot first.` Reserved slots return a reserved-slot message. A person
+can own only one slot; updates move the registry row and release the old slot.
+`GET /api/fingerprint-slots/` returns:
+
+```json
+{
+  "total": 127,
+  "occupied": 1,
+  "reserved": 0,
+  "available": 126,
+  "slots": [
+    {
+      "slot_number": 1,
+      "status": "OCCUPIED",
+      "member_id": 6,
+      "member_name": "Amina Keza",
+      "source": "MANUAL_ASSIGNMENT",
+      "enrolled_at": "2026-12-29T08:00:00+02:00"
+    }
+  ]
+}
+```
 
 **List filters**
 
@@ -731,7 +811,7 @@ Read-only, newest first.
 
 | Query | Meaning |
 | --- | --- |
-| `status` | `MEMBER`, `VISITOR`, `UNKNOWN` or a comma-separated list |
+| `status` | `MEMBER`, `VISITOR`, `UNKNOWN`, `ENROLLED` or a comma-separated list |
 | `date_from` | ISO date or datetime (inclusive) |
 | `date_to` | ISO date or datetime (inclusive) |
 | `device` | numeric device id |
@@ -782,6 +862,25 @@ For `MEMBER`/`VISITOR`, `member` is:
   "today": { "total": 9, "members": 5, "visitors": 2, "unknowns": 2 },
   "totals": { "members": 3, "visitors": 2, "registered": 5 },
   "devices": { "total": 2, "online": 2 },
+  "slots": {
+    "total": 127,
+    "occupied": 4,
+    "reserved": 0,
+    "available": 123,
+    "percent_used": 3.1,
+    "last_updated": "2026-12-29T09:00:00+02:00",
+    "recent": [
+      {
+        "slot_number": 6,
+        "status": "OCCUPIED",
+        "source": "REMOTE_DASHBOARD",
+        "member_id": 6,
+        "member_name": "Amina Keza",
+        "device_id": "ESP32-01",
+        "enrolled_at": "2026-12-29T08:58:00+02:00"
+      }
+    ]
+  },
   "status_distribution": [
     { "status": "MEMBER", "count": 5 },
     { "status": "VISITOR", "count": 2 },
@@ -797,6 +896,49 @@ For `MEMBER`/`VISITOR`, `member` is:
 
 `trend` always contains seven consecutive days ending today. `hourly` always
 contains 24 buckets. Times are localised to `TIME_ZONE`.
+
+#### `GET /api/logs/report-summary/`
+
+Authenticated read-only metadata endpoint used by the Reports page. It accepts
+the same filters as `/api/logs/` and returns:
+
+```json
+{
+  "generated_at": "2026-12-29T09:00:00+02:00",
+  "timezone": "Africa/Kigali",
+  "total": 53,
+  "by_status": [
+    { "status": "MEMBER", "label": "Member", "count": 30 },
+    { "status": "VISITOR", "label": "Visitor", "count": 10 },
+    { "status": "UNKNOWN", "label": "Unknown / Intruder", "count": 8 },
+    { "status": "ENROLLED", "label": "Hardware enrolled", "count": 5 }
+  ],
+  "devices": [
+    { "device_id": "ESP32-01", "location_name": "Main Entrance", "count": 53 }
+  ],
+  "source": { "live": 50, "buffered_sync": 3 },
+  "range": {
+    "first_event": "2026-12-01T08:00:00+02:00",
+    "last_event": "2026-12-29T08:59:00+02:00"
+  },
+  "slots": { "...": "same slot summary as dashboard stats" },
+  "filters": { "status": "UNKNOWN" }
+}
+```
+
+#### `GET /api/logs/export/?filetype=csv|pdf`
+
+Administrator/staff only; accepts every `/api/logs/` filter and exports exactly
+the matching rows.
+
+- **CSV** columns: Timestamp (local), Timestamp (UTC), Status, Access result /
+  description, Person, Username, Role, Phone, Email, Device, Device ID,
+  Hardware slot, Source, Notification. UTF-8 with BOM for Excel.
+- **PDF** (landscape A4): branded title, generated time, server timezone,
+  applied filter summary, summary statistics table, status legend, detailed
+  event table (timestamp, status, person/username, role, contact, device,
+  source, slot, description), page-numbered footer, and truncation notice when
+  more than 3,000 rows match (CSV remains complete).
 
 ### 5.4 Devices (dashboard)
 
@@ -825,17 +967,27 @@ Administrator only (staff/superuser). Queues a short-lived `ENROLL` command for
 the terminal and triggers the same two-step sensor enrollment as the physical
 button. An optional `member_id` assigns the reported sensor slot to that person
 on success, which is what drives role-aware LCD messages on later scans.
+
+An optional explicit target slot can be sent as `slot_number`, `hardware_slot`
+or `target_slot` (1–127); leave blank to let the device choose the next free
+slot. The target slot is validated against the registry and reserved
+(`RESERVED`) for the command until success, failure, expiry or conflict. A
+member who already owns a slot, or a slot already taken/reserved, is rejected
+with `400` and a clear slot-conflict message before any command is created.
+
 Repeating the call while a command is pending/in progress returns the existing
 command (`200`); a new command returns `201`.
 
 ```json
 {
   "member_id": 6,
-  "detail": "Remote enrollment armed. The device will start on its next poll - place the finger on the sensor twice. Slot will be assigned to Amina Keza.",
+  "slot_number": 4,
+  "detail": "Remote enrollment armed. The device will start on its next poll - place the finger on the sensor twice. Target sensor slot: 4. Slot will be assigned to Amina Keza.",
   "command": {
     "id": 7,
     "command": "ENROLL",
     "status": "PENDING",
+    "target_slot": 4,
     "hardware_slot": null,
     "member_id": 6,
     "member_name": "Amina Keza",
@@ -850,7 +1002,7 @@ command (`200`); a new command returns `201`.
 
 `GET /api/devices/` includes the latest `remote_enrollment` object (or `null`)
 so the dashboard can show `PENDING`, `DELIVERED`, `COMPLETED`, `FAILED` or
-`EXPIRED` and the enrolled sensor slot.
+`EXPIRED`, the target slot and the enrolled sensor slot.
 
 ### 5.5 Device-facing API
 
@@ -876,9 +1028,19 @@ All three endpoints require `X-Device-API-Key`. Missing or wrong keys return
 - An unmatched/unassigned slot is recorded as `UNKNOWN`.
 - The response adds `role`, `role_display`, `lcd_line1` and `lcd_line2` for the
   terminal: `MEMBER ACCESS`, `VISITOR ACCESS` or `UNKNOWN PERSON`.
-- Returns `201` with the created log object.
-- Errors: `400` for validation, `401` for auth, `404` for unknown device in the
-  heartbeat/sync endpoints.
+- `ENROLLED` events report the sensor slot and return `200`. The server claims
+  the slot in the registry (`OCCUPIED`, associated with the active delivered
+  command/member when present) and records an `ENROLL_SUCCESS` audit row.
+- If an `ENROLLED` event reports a slot already owned by another person or
+  reserved by a different command, the server returns `409 Conflict` with
+  `slot_conflict: true` and a clear `detail` message; no entry log is written.
+  The firmware rolls back the sensor template with `deleteModel()` on conflict
+  or sync failure.
+- Every `GRANT`/`DENY`/slot action writes an immutable `AuditLog` row attributed
+  to the device (`actor_type = DEVICE`, `source_device_id = device_id`).
+- Returns `201` with the created log object (or `200` for `ENROLLED`).
+- Errors: `400` for validation, `401` for auth, `409` for slot conflict,
+  `404` for unknown device in the heartbeat/sync endpoints.
 
 #### `POST /api/device/heartbeat/`
 
@@ -930,15 +1092,27 @@ the device online. A command is returned only once (`PENDING` → `DELIVERED`).
   "device_id": "ESP32-01",
   "server_time": "2026-12-18T11:30:03+02:00",
   "commands": [
-    { "id": 7, "command": "ENROLL", "created_at": "...", "expires_at": "..." }
+    {
+      "id": 7,
+      "command": "ENROLL",
+      "target_slot": 4,
+      "created_at": "...",
+      "expires_at": "..."
+    }
   ]
 }
 ```
 
+The poll expires stale commands and releases any expired slot reservation
+before claiming the next pending command. `COMMAND_CLAIM` is audited per claim.
+
 #### `POST /api/device/commands/result/`
 
 Reports the outcome of a claimed command. On success `hardware_slot` (1-127) is
-required. A failed enrollment clears the slot and records `detail`.
+required. The server occupies that slot for the selected member and fails the
+command with `409 Conflict` (releasing any reservation) if the slot belongs to
+another person. A failed enrollment releases the reserved target slot and
+records `detail`.
 
 ```json
 {
@@ -947,6 +1121,56 @@ required. A failed enrollment clears the slot and records `detail`.
   "success": true,
   "hardware_slot": 4,
   "detail": "Fingerprint stored in sensor slot 4."
+}
+```
+
+### 5.6 Audit trail
+
+#### `GET /api/audit-logs/`
+
+Administrator/staff only (read-only account receives `403`). Returns paginated
+immutable audit rows with display labels (`action_display`, `outcome_display`,
+`actor_type_display`, `target_type_display`, `source_channel_display`) and
+JSON `old_value` / `new_value` / `metadata`.
+
+| Query | Meaning |
+| --- | --- |
+| `action` | exact action code, e.g. `GRANT`, `SLOT_CONFLICT`, `LOGIN_FAILED` |
+| `outcome` | `SUCCESS`, `FAILURE`, `DENIED`, `ERROR` |
+| `actor_type` | `USER`, `DEVICE`, `SYSTEM` |
+| `target_type` | `MEMBER`, `FINGERPRINT_SLOT`, `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM` |
+| `source_channel` | `WEB_DASHBOARD`, `DEVICE_API`, `DJANGO_ADMIN`, `SYSTEM`, `API` |
+| `actor` | matches actor label, username or source device id |
+| `date_from` / `date_to` | ISO date or datetime bounds |
+| `search` | actor, target, reason, device id or source IP |
+| `page`, `page_size` | pagination |
+
+Example row:
+
+```json
+{
+  "id": 42,
+  "timestamp": "2026-12-29T09:15:00+02:00",
+  "actor_type": "USER",
+  "actor_type_display": "User",
+  "actor_user": 1,
+  "actor_label": "Engineer",
+  "action": "SLOT_CONFLICT",
+  "action_display": "Slot conflict",
+  "target_type": "FINGERPRINT_SLOT",
+  "target_type_display": "Fingerprint slot",
+  "target_id": "3",
+  "target_label": "Slot 3",
+  "outcome": "DENIED",
+  "outcome_display": "Denied",
+  "source_ip": "203.0.113.10",
+  "source_device_id": "",
+  "source_channel": "WEB_DASHBOARD",
+  "source_channel_display": "Web dashboard",
+  "old_value": { "slot_number": 3, "owner": "Alice Two" },
+  "new_value": { "slot_number": 3, "requested_for": "Bob Two" },
+  "reason": "Attempt to assign unavailable slot 3.",
+  "metadata": null
 }
 ```
 
@@ -1084,17 +1308,20 @@ src/
 ├── hooks/useDashboardSocket.js
 ├── utils/{constants,format}.js
 ├── components/
-│   ├── Layout.jsx           # sidebar + topbar + outlet
-│   ├── ProtectedRoute.jsx
+│   ├── Layout.jsx           # sidebar + topbar + outlet (Audit trail admin link)
+│   ├── ProtectedRoute.jsx, AdminRoute.jsx
 │   ├── PageHeader.jsx, StatCard.jsx
 │   ├── LiveFeed.jsx, EventCard.jsx
+│   ├── SlotOccupancyCard.jsx         # dashboard "slots taken" card
+│   ├── AccessConfirmationPopup.jsx   # big live confirmation overlay
 │   ├── TrafficChart.jsx, HourlyChart.jsx, StatusDonut.jsx
-│   ├── MemberCard.jsx, MemberForm.jsx
+│   ├── MemberCard.jsx, MemberForm.jsx # slot availability/taken feedback
 │   ├── Modal.jsx, ConfirmDialog.jsx
 │   ├── Pagination.jsx, Loader.jsx, EmptyState.jsx, ErrorBanner.jsx
 │   ├── Badges.jsx, ChartTooltip.jsx
-│   └── LoginPage.jsx, DashboardPage.jsx, MembersPage.jsx,
-│       LogsPage.jsx, DevicesPage.jsx, NotFoundPage.jsx
+│   └── pages: LoginPage.jsx, DashboardPage.jsx, MembersPage.jsx,
+│       LogsPage.jsx, DevicesPage.jsx, ReportsPage.jsx,
+│       AuditTrailPage.jsx, NotFoundPage.jsx
 ```
 
 ### State and data flow
@@ -1106,6 +1333,22 @@ src/
   slow response from an older filter cannot overwrite newer results.
 - Dashboard stats are refetched when a WebSocket event arrives (throttled) and
   the live feed is updated locally.
+- The Dashboard also shows `SlotOccupancyCard` from `stats.slots` and queues
+  live events into `AccessConfirmationPopup`: green `ACCESS GRANTED — MEMBER
+  ENTERED`, blue `VISITOR ACCESS — VISITOR ENTERED`, red `SECURITY ALERT —
+  INTRUDER DETECTED`, amber `ENROLLMENT COMPLETE — FINGERPRINT ENROLLED`. The
+  overlay has bold high-contrast typography, auto-dismiss (~6 s), manual close,
+  rapid-event queue, `role="alert"` and reduced-motion support.
+- The Reports page loads `/api/logs/report-summary/` plus a 10-row preview,
+  exposes date/status/device/search filters, summary cards, field definitions,
+  and admin-only CSV/PDF export buttons matching the active filters.
+- The admin-only Audit trail page (`/audit`, guarded by `AdminRoute`) lists
+  `/api/audit-logs/` with filters, expandable rows and old → new JSON panels.
+  Public read-only accounts are redirected away and receive `403` from the API.
+- Member form loads `/api/fingerprint-slots/` to show whether a chosen slot is
+  free, taken by someone else or reserved, and blocks taken slots client-side
+  before the server also rejects them. Devices page shows an optional explicit
+  target-slot input with the same feedback plus clear slot-conflict errors.
 - All async surfaces have loading, empty and error states.
 
 ### Responsive design
@@ -1167,6 +1410,21 @@ quickly and vendor code caches independently.
 - Event role/status consistency and future-timestamp limits are enforced
   server-side.
 - Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` caps request bodies at 6 MB.
+- AS608 slot uniqueness is enforced in the `FingerprintSlot` registry and
+  `Member.hardware_slot` unique column; all member, device event, command and
+  firmware paths reject or roll back a duplicate slot with a clear message.
+- A person can own only one occupied slot; re-enrollment of an already
+  enrolled member is blocked.
+
+### Audit trail
+
+- `AuditLog` rows are append-only: the API is read-only and Django admin
+  disables add/change/delete for every user.
+- Audit writes go through `audit.services.record_audit()`, which normalises
+  actors (device principals are recorded as `DEVICE`, never as a `User` FK)
+  and never raises into the business transaction.
+- Audit access is administrator/staff only; public read-only accounts receive
+  `403` and are redirected away from `/audit` in the dashboard.
 
 ### Transport and browser hardening
 
@@ -1280,9 +1538,15 @@ python manage.py send_test_email
 - [ ] Invalid image → `400`.
 - [ ] `POST /api/members/{id}/enroll/` queues a template.
 - [ ] `GET /api/logs/?status=UNKNOWN` filters correctly.
-- [ ] `GET /api/dashboard/stats/` returns 7 trend days and 24 hours.
+- [ ] `GET /api/dashboard/stats/` returns 7 trend days, 24 hours and `slots`.
+- [ ] `GET /api/fingerprint-slots/` returns all 127 slots with owner labels.
+- [ ] Assigning an occupied slot → `400` with "Slot N is already taken by …".
+- [ ] `GET /api/logs/report-summary/` returns metadata, counts and slot summary.
+- [ ] CSV/PDF exports require admin and match the active filters.
+- [ ] `GET /api/audit-logs/` is admin-only and supports filters/search.
 - [ ] Device event with a wrong key → `401`.
 - [ ] `UNKNOWN` with a `member_id` → `400`.
+- [ ] `ENROLLED` on an occupied slot → `409` with `slot_conflict: true`.
 - [ ] Template sync returns base64 templates and marks them `SYNCED`.
 - [ ] The database column contains ciphertext, not readable template bytes.
 
@@ -1292,6 +1556,9 @@ python manage.py send_test_email
 - [ ] Posting a MEMBER event adds a green card instantly.
 - [ ] Posting a VISITOR event adds a blue card instantly.
 - [ ] Posting an UNKNOWN event adds a red card with no personal data.
+- [ ] Live events show the large confirmation popup (granted, visitor,
+      intruder, enrolled) and auto-dismiss/queue correctly.
+- [ ] Dashboard "Fingerprint slots taken" count matches the database registry.
 - [ ] Counters and charts update.
 - [ ] Invalid/expired token → close code `4401`.
 
@@ -1302,6 +1569,12 @@ python manage.py send_test_email
 - [ ] Member create/edit/delete work with photo upload.
 - [ ] Logs status and date filters work, including rapid changes.
 - [ ] Devices show online/offline and last seen.
+- [ ] Both physical button and dashboard Enroll fingerprint work; a taken
+      slot shows a clear error and cannot be enrolled.
+- [ ] Member form shows free/taken/reserved slot state before saving.
+- [ ] Reports page shows metadata, summary cards, preview, field guide and
+      working CSV/PDF exports for admins.
+- [ ] Audit trail page is visible only to admins and expands old → new values.
 - [ ] Layout is usable at 360 px, 768 px and 1440 px.
 - [ ] Loading, empty and error states render.
 - [ ] `npm.cmd run build` succeeds.
@@ -1330,6 +1603,13 @@ python manage.py send_test_email
 | `status must be VISITOR` | Role/status mismatch | Send the member's actual role |
 | Templates fail to decrypt | Key changed | Restore the original `TEMPLATE_ENCRYPTION_KEY` |
 | No events across multiple workers | In-memory channel layer | Set `REDIS_URL` |
+| `Slot N is already taken by …` | Slot registry says the slot is owned by another person | Choose a free slot, clear the owner's slot, or let the device auto-pick |
+| `Slot N is reserved for an active enrollment command` | A remote enrollment is pending/delivered for that slot | Wait for the command to complete/expire (`DEVICE_COMMAND_TTL_SECONDS`) or pick another slot |
+| Device shows `Slot taken / Enrollment blocked` | Sensor or server rejected the target slot (409 or occupied on sensor) | Use a free slot; the firmware deleted the unsaved template |
+| `no such table: members_fingerprintslot` / `audit_auditlog` / `target_slot` | Pending migrations on the server | Run `python manage.py migrate` and redeploy |
+| Audit page empty or `403` | Account is not staff/superuser, or events happened before deploying the audit migration | Sign in as an administrator; audit rows exist only for actions after deployment |
+| Live popup does not appear | Browser WebSocket disconnected or event was replayed on page load | Check the Live pill; real-time WebSocket events trigger popups, not buffered page reloads |
+| Reports PDF truncated | More than 3,000 matching rows | Narrow the filters or use CSV for the full history |
 
 ---
 
@@ -1342,6 +1622,12 @@ python manage.py send_test_email
 - [ ] HTTPS with `DJANGO_SECURE_SSL_REDIRECT=True` and
       `DJANGO_SECURE_COOKIES=True`
 - [ ] Redis channel layer (`REDIS_URL`) for multiple workers
+- [ ] Run `python manage.py migrate` after pulling the slot registry, audit
+      trail, and device `target_slot` migrations
+- [ ] Confirm audit logs are accessible only to administrators (read-only
+      accounts redirected from `/audit` and `403` from `/api/audit-logs/`)
+- [ ] Confirm firmware includes `target_slot` handling, duplicate-finger guard
+      and `deleteModel()` rollback on slot conflict/sync failure
 - [ ] Daphne/Uvicorn behind Nginx with WebSocket upgrade headers
 - [ ] Static and media served by the reverse proxy or object storage
 - [ ] SMTP with SPF/DKIM configured; alerts verified end to end
@@ -1352,6 +1638,150 @@ python manage.py send_test_email
 - [ ] Log retention policy agreed
 - [ ] Monitoring for device heartbeats and failed email delivery
 - [ ] Frontend built with production API/WS URLs and served over HTTPS
+
+---
+
+## 15. Slot registry, audit trail, confirmation popups and reports
+
+### 15.1 One fingerprint per AS608 slot
+
+- New model `members.FingerprintSlot` (table `members_fingerprintslot`) stores
+  each slot's status (`OCCUPIED` / `RESERVED`), owner, device, command, source
+  and timestamps. Migration `members.0003_fingerprintslot` creates it and
+  `members.0004_backfill_fingerprint_slots` backfills existing
+  `Member.hardware_slot` and historical `ENROLLED` log slots.
+- Rules enforced by `backend/members/slots.py`:
+  - A slot number can belong to at most one person / template.
+  - A person can own at most one occupied slot (`Member.hardware_slot` is
+    unique and `FingerprintSlot.member` is a unique OneToOne relation).
+  - Reserved slots belong to one active remote `DeviceCommand`; claiming or
+    reserving them for another command/person raises `SlotConflict`.
+  - Expired commands, failed enrollments, deleted members and changed member
+    slots release the old registry row.
+- Error message contract:
+  - Occupied: `Slot {n} is already taken by {owner}. Choose another free slot
+    or clear that person's slot first.`
+  - Reserved: `Slot {n} is reserved for an active enrollment command. Choose
+    another free slot or wait for it to finish.`
+  - Member already enrolled: `{name} already has a fingerprint enrolled in slot
+    {n}. A person can only own one fingerprint slot.`
+- Where enforced:
+  - Member create/update serializer and view (`PATCH/PUT /api/members/{id}/`).
+  - Remote enrollment (`POST /api/devices/{id}/enroll/`) validates/rejects
+    before creating a command and reserves an explicit free `target_slot` in a
+    transaction. A taken slot returns `400` and writes a `SLOT_CONFLICT` audit
+    row. The command poll returns `target_slot` to the firmware.
+  - Device `ENROLLED` events and command results occupy the slot atomically;
+    conflicts return `409 Conflict` with `slot_conflict: true`, fail the command
+    and release any reservation.
+  - Firmware (`ESP32_Firmware/ESP32_Firmware.ino`) still performs duplicate
+    finger detection before storing, reads `target_slot` from the command poll,
+    verifies that slot is free on the sensor with `loadModel`, and on a `409`
+    or unreachable-server sync failure removes the newly stored template with
+    `finger.deleteModel()` and reports the failed command. Local and Render
+    server URLs and the existing WiFi/API-key credentials are preserved.
+- Dashboard/member UI:
+  - `MemberForm` fetches `/api/fingerprint-slots/` and shows inline
+    free/taken/reserved state, blocking a taken slot before submit (the server
+    repeats the check).
+  - `DevicesPage` provides an optional target sensor slot input with the same
+    inline availability feedback and clear server error toasts. Slot rows are
+    refreshed after enrollment attempts.
+- `GET /api/fingerprint-slots/` returns the complete 1–127 map with
+  occupied/reserved/available totals.
+
+### 15.2 Immutable audit trail
+
+- New app `backend/audit/` (`AuditLog`, `record_audit()`, read-only serializer,
+  viewset, URLs, read-only admin, migration `audit.0001_initial`).
+- Recorded events include:
+  - Authentication: login success (`LOGIN`), failed login (`LOGIN_FAILED`),
+    account registration (`REGISTER`), password reset requests/completions.
+  - Members: create/update/delete snapshots, template enrollment queue.
+  - Slots: occupation, release, conflicts, remote reservation.
+  - Devices: access grants/denials from device events, command claim, command
+    result success/failure, enrollment success/failure.
+  - Settings: Brevo API key install/removal and deployment test email
+    outcomes (key values are never stored; only fingerprints/source metadata).
+- Each row stores actor type/user/label, action, target type/id/label, outcome,
+  UTC timestamp, source IP/device/channel, old/new JSON values, reason and
+  metadata. `record_audit()` catches and logs its own failures so audit errors
+  never break a scan, enrollment or dashboard request; it also normalises
+  device principals so they are stored as `actor_type=DEVICE` rather than a
+  `User` foreign key.
+- `GET /api/audit-logs/` supports action/outcome/actor/target/channel/date/
+  search filters and pagination. Staff/superusers only; public read-only
+  accounts receive `403`.
+- Frontend `/audit` page (`AuditTrailPage.jsx`) is wrapped in `AdminRoute`,
+  linked in the sidebar Administration section, and shows filterable,
+  expandable rows with old → new value and metadata panels.
+- Django admin `AuditLogAdmin` blocks add/change/delete for all users.
+
+### 15.3 Dashboard slot-count card
+
+- `GET /api/dashboard/stats/` includes `slots`: total (127), occupied, reserved,
+  available, percent used, last updated and up to five recently occupied slots
+  with owner/device/time.
+- `SlotOccupancyCard.jsx` renders the prominent dashboard card: large
+  `occupied / 127` number, percentage progress bar, Taken / Available /
+  Reserved metrics and recent slot chips. It refreshes after live WebSocket
+  events (throttled stats refresh).
+
+### 15.4 Big live confirmation popups
+
+- `AccessConfirmationPopup.jsx` listens to live dashboard WebSocket events and
+  queues centered high-contrast overlays:
+  - `ACCESS GRANTED` / `MEMBER ENTERED` (green),
+  - `VISITOR ACCESS` / `VISITOR ENTERED` (blue),
+  - `SECURITY ALERT` / `INTRUDER DETECTED` (red, pulse + shake),
+  - `ENROLLMENT COMPLETE` / `FINGERPRINT ENROLLED` (amber, shows slot).
+- Overlays use maximum-weight bold typography, name/location/time metadata,
+  ~6-second auto-dismiss countdown, manual close button, event queue for rapid
+  scans, `role="alert"`/`aria-live="assertive"` and respect
+  `prefers-reduced-motion`. Initial page-load history does not trigger popups;
+  only live WebSocket events do.
+
+### 15.5 Professional Reports page
+
+- `ReportsPage.jsx` uses `GET /api/logs/report-summary/` plus
+  `GET /api/logs/?page_size=10` for a live preview. It provides:
+  - Report header with generated time, server timezone, first/latest event and
+    slot occupancy badge.
+  - Filters: date from/to, activity type, device, debounced search (all applied
+    identically to preview and exports).
+  - Five summary cards (total, members granted, visitors granted, unknown /
+    denied, enrollments) and status legend.
+  - Upgraded CSV/PDF export cards with descriptions, feature lists and
+    administrator-only download buttons.
+  - Preview table with person/description, device, role, slot, source and alert
+    status.
+  - “What every report field means” guide documenting timestamps, status
+    definitions, person snapshot/contact fields, device/slot, live vs buffered
+    source and notification status.
+- Backend exports (`backend/logs/reports.py`):
+  - CSV has all 14 columns and UTF-8 BOM for Excel, complete matching history.
+  - PDF is landscape A4 with title, generated metadata, filter summary, full
+    matching-set status counts, status legend, detailed table with descriptions,
+    page-numbered footer and a truncation notice when capped at 3,000 rows.
+
+### 15.6 Tests and deployment notes
+
+New/updated test modules:
+
+```powershell
+cd backend
+python manage.py test audit members logs devices
+```
+
+Covers audit immutability/permissions/filters, login audit, slot registry
+conflicts/reservations/release, explicit target-slot remote enrollment, device
+`ENROLLED` 409 handling, grant/deny audits, dashboard slot summary, report
+summary and CSV/PDF exports. Existing `accounts`, `config`, `notifications`,
+`devices` tests remain in place.
+
+After deploying the backend, run `python manage.py migrate` (or let the host
+release step run it) before using the new slot/audit fields. The dashboard
+requires no new environment variables.
 
 ---
 

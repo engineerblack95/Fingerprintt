@@ -4,6 +4,7 @@ import {
   ExternalLink,
   FileText,
   Fingerprint,
+  History,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -87,19 +88,31 @@ export function Layout() {
 
           <span className="nav-label nav-label-spaced">Administration</span>
           {isAdmin ? (
-            <a
-              href={ADMIN_URL}
-              className="nav-item"
-              target="_blank"
-              rel="noreferrer"
-              title="Open the Django admin dashboard in a new tab"
-            >
-              <span className="nav-icon">
-                <Settings size={19} />
-              </span>
-              <span>Django admin</span>
-              <ExternalLink size={13} className="nav-external" />
-            </a>
+            <>
+              <NavLink
+                to="/audit"
+                className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
+              >
+                <span className="nav-icon">
+                  <History size={19} />
+                </span>
+                <span>Audit trail</span>
+                <span className="nav-active-dot" />
+              </NavLink>
+              <a
+                href={ADMIN_URL}
+                className="nav-item"
+                target="_blank"
+                rel="noreferrer"
+                title="Open the Django admin dashboard in a new tab"
+              >
+                <span className="nav-icon">
+                  <Settings size={19} />
+                </span>
+                <span>Django admin</span>
+                <ExternalLink size={13} className="nav-external" />
+              </a>
+            </>
           ) : (
             <span className="nav-access-note">
               <ShieldCheck size={14} /> Limited access account

@@ -14,6 +14,7 @@ from accounts.permissions import IsAdministrator
 from devices.models import Device
 from devices.utils import online_devices_q
 from members.models import Member
+from members.slots import MAX_FINGERPRINT_SLOTS, slot_summary
 
 from .models import EntryLog
 from .reports import build_csv_response, build_pdf_response
@@ -123,8 +124,71 @@ class EntryLogExportView(APIView):
             request.query_params,
         )
         if filetype == "pdf":
-            return build_pdf_response(queryset)
+            return build_pdf_response(queryset, request.query_params)
         return build_csv_response(queryset)
+
+
+class ReportSummaryView(APIView):
+    """GET /api/logs/report-summary/ - metadata and breakdown for Reports page."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        queryset = filter_entry_logs(
+            EntryLog.objects.select_related("member", "device").all(),
+            request.query_params,
+        )
+        total = queryset.count()
+        status_counts = {choice: 0 for choice, _ in EntryLog.Status.choices}
+        for row in queryset.values("status").annotate(count=Count("id")):
+            status_counts[row["status"]] = row["count"]
+
+        device_breakdown = list(
+            queryset.values("device__device_id", "device__location_name")
+            .annotate(count=Count("id"))
+            .order_by("-count")
+        )
+        synced_count = queryset.filter(synced_from_device=True).count()
+        first = queryset.order_by("timestamp").values_list("timestamp", flat=True).first()
+        last = queryset.order_by("-timestamp").values_list("timestamp", flat=True).first()
+        now = timezone.now()
+        return Response(
+            {
+                "generated_at": now.isoformat(),
+                "timezone": str(timezone.get_current_timezone()),
+                "total": total,
+                "by_status": [
+                    {
+                        "status": choice,
+                        "label": label,
+                        "count": status_counts[choice],
+                    }
+                    for choice, label in EntryLog.Status.choices
+                ],
+                "devices": [
+                    {
+                        "device_id": row["device__device_id"],
+                        "location_name": row["device__location_name"],
+                        "count": row["count"],
+                    }
+                    for row in device_breakdown
+                ],
+                "source": {
+                    "live": max(0, total - synced_count),
+                    "buffered_sync": synced_count,
+                },
+                "range": {
+                    "first_event": first.isoformat() if first else None,
+                    "last_event": last.isoformat() if last else None,
+                },
+                "slots": slot_summary(),
+                "filters": {
+                    key: value
+                    for key, value in request.query_params.items()
+                    if value
+                },
+            }
+        )
 
 
 class DashboardStatsView(APIView):
@@ -214,6 +278,10 @@ class DashboardStatsView(APIView):
                     "registered": Member.objects.filter(is_active=True).count(),
                 },
                 "devices": {"total": devices_total, "online": devices_online},
+                "slots": {
+                    **slot_summary(),
+                    "total": MAX_FINGERPRINT_SLOTS,
+                },
                 "status_distribution": [
                     {"status": choice, "count": status_counts[choice]}
                     for choice, _ in EntryLog.Status.choices

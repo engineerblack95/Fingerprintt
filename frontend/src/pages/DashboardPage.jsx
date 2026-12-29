@@ -27,11 +27,24 @@ import { LiveFeed } from '../components/LiveFeed';
 import { EmailHealthCard } from '../components/EmailHealthCard';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { Skeleton } from '../components/Loader';
+import { SlotOccupancyCard } from '../components/SlotOccupancyCard';
+import {
+  AccessConfirmationPopup,
+  alertFromEvent,
+} from '../components/AccessConfirmationPopup';
 
 const EMPTY_STATS = {
   today: { total: 0, members: 0, visitors: 0, unknowns: 0 },
   totals: { members: 0, visitors: 0, registered: 0 },
   devices: { total: 0, online: 0 },
+  slots: {
+    total: 127,
+    occupied: 0,
+    reserved: 0,
+    available: 127,
+    percent_used: 0,
+    recent: [],
+  },
   status_distribution: [],
   trend: [],
   hourly: [],
@@ -71,6 +84,7 @@ export function DashboardPage() {
   const [error, setError] = useState('');
   const [liveCount, setLiveCount] = useState(0);
   const [lastUpdated, setLastUpdated] = useState(null);
+  const [alertQueue, setAlertQueue] = useState([]);
   const statsTimerRef = useRef(null);
   const liveEventIdRef = useRef(0);
   const statsRequestRef = useRef(0);
@@ -132,6 +146,7 @@ export function DashboardPage() {
     };
     setEvents((current) => [event, ...current].slice(0, 30));
     setLiveCount((current) => current + 1);
+    setAlertQueue((current) => [...current, alertFromEvent(event)].slice(-8));
 
     window.clearTimeout(statsTimerRef.current);
     statsTimerRef.current = window.setTimeout(() => {
@@ -144,6 +159,10 @@ export function DashboardPage() {
     onEvent: handleLiveEvent,
     enabled: Boolean(accessToken),
   });
+
+  const dismissAlert = useCallback((alertId) => {
+    setAlertQueue((current) => current.filter((item) => item.id !== alertId));
+  }, []);
 
   const data = stats || EMPTY_STATS;
   const today = data.today;
@@ -245,6 +264,8 @@ export function DashboardPage() {
           loading={loading && !stats}
         />
       </div>
+
+      <SlotOccupancyCard slots={data.slots} loading={loading && !stats} />
 
       <div className="dashboard-grid">
         <section className="card chart-card">
@@ -360,6 +381,11 @@ export function DashboardPage() {
         <span>Last updated {lastUpdated ? formatDateTime(lastUpdated) : '—'}</span>
         <span>Edge matching · encrypted templates · no fingerprint images stored</span>
       </footer>
+
+      <AccessConfirmationPopup
+        alert={alertQueue[0] || null}
+        onDismiss={dismissAlert}
+      />
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 
 import { ProtectedRoute } from './components/ProtectedRoute';
+import { AdminRoute } from './components/AdminRoute';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
 import { RegisterPage } from './pages/RegisterPage';
@@ -11,6 +12,7 @@ import { MembersPage } from './pages/MembersPage';
 import { LogsPage } from './pages/LogsPage';
 import { DevicesPage } from './pages/DevicesPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { AuditTrailPage } from './pages/AuditTrailPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 
 export default function App() {
@@ -28,6 +30,9 @@ export default function App() {
           <Route path="/logs" element={<LogsPage />} />
           <Route path="/reports" element={<ReportsPage />} />
           <Route path="/devices" element={<DevicesPage />} />
+          <Route element={<AdminRoute />}>
+            <Route path="/audit" element={<AuditTrailPage />} />
+          </Route>
         </Route>
       </Route>
       <Route path="*" element={<NotFoundPage />} />

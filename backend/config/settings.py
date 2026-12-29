@@ -93,6 +93,7 @@ INSTALLED_APPS = [
     "channels",
     # Local apps
     "accounts",
+    "audit",
     "members",
     "devices",
     "logs",

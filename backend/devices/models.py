@@ -1,6 +1,7 @@
 from datetime import timedelta
 
 from django.conf import settings
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -80,6 +81,14 @@ class DeviceCommand(models.Model):
         related_name="device_commands",
     )
     hardware_slot = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Optional explicit sensor slot requested by the administrator. When set,
+    # the slot is reserved in FingerprintSlot and the firmware stores the new
+    # template there (or fails clearly if the sensor slot is already busy).
+    target_slot = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(127)],
+    )
     # Optional: when an administrator selects a person before enrolling, the
     # reported sensor slot is assigned to that person so future scans can show
     # the correct MEMBER/VISITOR message on the terminal.

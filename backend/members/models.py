@@ -55,6 +55,73 @@ class Member(models.Model):
         return self.role == self.Role.VISITOR
 
 
+class FingerprintSlot(models.Model):
+    """Database registry of occupied/reserved AS608 fingerprint slots (1-127).
+
+    The physical sensor can hold templates independently of the dashboard, so
+    this table is the authoritative record of which slots are taken, reserved
+    or free. ``Member.hardware_slot`` remains the quick link on the profile and
+    is kept in sync with this registry.
+    """
+
+    class Status(models.TextChoices):
+        OCCUPIED = "OCCUPIED", "Occupied"
+        RESERVED = "RESERVED", "Reserved"
+
+    class Source(models.TextChoices):
+        PHYSICAL_BUTTON = "PHYSICAL_BUTTON", "Physical button"
+        REMOTE_DASHBOARD = "REMOTE_DASHBOARD", "Remote dashboard"
+        MANUAL_ASSIGNMENT = "MANUAL_ASSIGNMENT", "Manual assignment"
+        HISTORICAL_IMPORT = "HISTORICAL_IMPORT", "Historical import"
+        API = "API", "Device API"
+
+    slot_number = models.PositiveSmallIntegerField(
+        primary_key=True,
+        validators=[MinValueValidator(1), MaxValueValidator(127)],
+        help_text="AS608 sensor slot number (1-127).",
+    )
+    status = models.CharField(
+        max_length=10, choices=Status.choices, default=Status.OCCUPIED
+    )
+    member = models.OneToOneField(
+        Member,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="slot_assignment",
+    )
+    device = models.ForeignKey(
+        "devices.Device",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="slot_assignments",
+    )
+    command = models.ForeignKey(
+        "devices.DeviceCommand",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="slot_reservations",
+    )
+    source = models.CharField(
+        max_length=20, choices=Source.choices, default=Source.MANUAL_ASSIGNMENT
+    )
+    enrolled_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["slot_number"]
+        indexes = [
+            models.Index(fields=["status"]),
+            models.Index(fields=["member"]),
+        ]
+
+    def __str__(self) -> str:
+        owner = self.member.full_name if self.member_id else "Unassigned"
+        return f"Slot {self.slot_number} · {self.status} · {owner}"
+
+
 class FingerprintTemplate(models.Model):
     """Encrypted fingerprint template. Raw images are never stored."""
 

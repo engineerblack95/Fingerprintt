@@ -1,7 +1,13 @@
-from django.db.models.signals import post_delete, pre_save
+from django.db.models.signals import post_delete, pre_delete, pre_save
 from django.dispatch import receiver
 
-from .models import Member
+from .models import FingerprintSlot, Member
+
+
+@receiver(pre_delete, sender=Member)
+def release_member_slot(sender, instance: Member, **kwargs):
+    # Delete the registry row before Django's SET_NULL collector nulls the FK.
+    FingerprintSlot.objects.filter(member=instance).delete()
 
 
 @receiver(post_delete, sender=Member)

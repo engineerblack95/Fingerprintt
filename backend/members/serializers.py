@@ -10,8 +10,12 @@ from django.db import transaction
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
+from audit.models import AuditLog
+from audit.services import record_audit
+
 from .crypto import encrypt_template
 from .models import FingerprintTemplate, Member
+from .slots import SlotConflict, get_slot_owner
 from .utils import absolute_photo_url
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,15 @@ class MemberSerializer(serializers.ModelSerializer):
 
 
 class MemberWriteSerializer(serializers.ModelSerializer):
+    # Declared explicitly so DRF's auto-generated UniqueValidator does not
+    # replace our clearer "slot already taken by <owner>" error (and audit row).
+    hardware_slot = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=127,
+    )
+
     class Meta:
         model = Member
         fields = (
@@ -125,6 +138,43 @@ class MemberWriteSerializer(serializers.ModelSerializer):
 
     def validate_email(self, value: str) -> str:
         return value.strip().lower()
+
+    def validate_hardware_slot(self, value):
+        if value is None:
+            return value
+        exclude_id = self.instance.pk if self.instance else None
+        owner, _owner_member, _row, slot_status = get_slot_owner(
+            value, exclude_member_id=exclude_id
+        )
+        if owner:
+            member_name = (
+                self.instance.full_name if self.instance else self.initial_data.get("full_name", "")
+            )
+            if slot_status == "RESERVED":
+                detail = (
+                    f"Slot {value} is reserved for an active enrollment command. "
+                    "Choose another free slot or wait for it to finish."
+                )
+            else:
+                detail = (
+                    f"Slot {value} is already taken by {owner}. Choose another free "
+                    "slot or clear that person's slot first."
+                )
+            request = self.context.get("request")
+            record_audit(
+                action=AuditLog.Action.SLOT_CONFLICT,
+                outcome=AuditLog.Outcome.DENIED,
+                actor=getattr(request, "user", None),
+                request=request,
+                target_type=AuditLog.TargetType.FINGERPRINT_SLOT,
+                target_id=value,
+                target_label=f"Slot {value}",
+                old_value={"slot_number": value, "owner": owner},
+                new_value={"slot_number": value, "requested_for": member_name},
+                reason=f"Attempt to assign unavailable slot {value}.",
+            )
+            raise serializers.ValidationError(detail)
+        return value
 
     def save(self, **kwargs):
         """Wrap storage/network failures of the photo upload as a clean 400.

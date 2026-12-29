@@ -26,6 +26,7 @@ class DeviceCommandSerializer(serializers.ModelSerializer):
             "status",
             "status_display",
             "hardware_slot",
+            "target_slot",
             "member_id",
             "member_name",
             "detail",
@@ -89,7 +90,7 @@ class DeviceCommandPollSerializer(serializers.Serializer):
 class DeviceCommandDeliverySerializer(serializers.ModelSerializer):
     class Meta:
         model = DeviceCommand
-        fields = ("id", "command", "created_at", "expires_at")
+        fields = ("id", "command", "target_slot", "created_at", "expires_at")
         read_only_fields = fields
 
 

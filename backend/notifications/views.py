@@ -21,6 +21,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.permissions import IsAdministrator
+from audit.models import AuditLog
+from audit.services import record_audit
 
 from .credentials import (
     clear_brevo_api_key,
@@ -181,6 +183,17 @@ class EmailKeyView(APIView):
             )
 
         set_brevo_api_key(candidate)
+        record_audit(
+            action=AuditLog.Action.SETTING_CHANGE,
+            actor=request.user,
+            request=request,
+            target_type=AuditLog.TargetType.SETTING,
+            target_id="brevo_api_key",
+            target_label="Brevo API key",
+            old_value={"source": "existing"},
+            new_value={"source": "database", "fingerprint": key_fingerprint(candidate)},
+            reason="Administrator installed a new Brevo API key.",
+        )
         return Response(
             {
                 "ok": True,
@@ -192,6 +205,17 @@ class EmailKeyView(APIView):
 
     def delete(self, request):
         clear_brevo_api_key()
+        record_audit(
+            action=AuditLog.Action.SETTING_CHANGE,
+            actor=request.user,
+            request=request,
+            target_type=AuditLog.TargetType.SETTING,
+            target_id="brevo_api_key",
+            target_label="Brevo API key",
+            old_value={"source": "database"},
+            new_value={"source": "environment"},
+            reason="Administrator removed the stored Brevo API key.",
+        )
         return Response(
             {
                 "ok": True,
@@ -246,6 +270,17 @@ class EmailTestView(APIView):
             message.send(fail_silently=False)
         except Exception as exc:  # noqa: BLE001 - report the cause to the admin
             logger.exception("Deployment test email failed")
+            record_audit(
+                action=AuditLog.Action.SETTING_CHANGE,
+                outcome=AuditLog.Outcome.FAILURE,
+                actor=request.user,
+                request=request,
+                target_type=AuditLog.TargetType.SETTING,
+                target_id="email_test",
+                target_label="Email test",
+                reason=f"Deployment test email failed: {type(exc).__name__}: {exc}",
+                metadata={"recipient": recipient},
+            )
             return Response(
                 {
                     "ok": False,
@@ -256,4 +291,14 @@ class EmailTestView(APIView):
             )
 
         logger.info("Deployment test email sent to %s", recipient)
+        record_audit(
+            action=AuditLog.Action.SETTING_CHANGE,
+            actor=request.user,
+            request=request,
+            target_type=AuditLog.TargetType.SETTING,
+            target_id="email_test",
+            target_label="Email test",
+            new_value={"recipient": recipient},
+            reason="Administrator sent a deployment test email.",
+        )
         return Response({"ok": True, "detail": f"Test email sent to {recipient}."})

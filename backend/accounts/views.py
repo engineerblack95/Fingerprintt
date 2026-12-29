@@ -15,6 +15,9 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from audit.models import AuditLog
+from audit.services import record_audit
+
 from .models import User
 from .serializers import (
     OwnerTokenObtainPairSerializer,
@@ -31,6 +34,44 @@ class LoginView(TokenObtainPairView):
     """POST /api/auth/login/ - obtain an access/refresh JWT pair."""
 
     serializer_class = OwnerTokenObtainPairSerializer
+
+    def post(self, request, *args, **kwargs):
+        raw_username = ""
+        if isinstance(request.data, dict):
+            raw_username = str(request.data.get("username", "")).strip()
+        serializer = self.get_serializer(data=request.data)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except Exception:
+            record_audit(
+                action=AuditLog.Action.LOGIN_FAILED,
+                outcome=AuditLog.Outcome.FAILURE,
+                actor_type=AuditLog.ActorType.SYSTEM,
+                actor_label=raw_username or "unknown",
+                request=request,
+                target_type=AuditLog.TargetType.AUTH,
+                target_label=raw_username or "unknown",
+                reason="Sign-in attempt failed (invalid credentials or inactive account).",
+                metadata={"username": raw_username},
+            )
+            raise
+        user = getattr(serializer, "user", None)
+        if user is None and raw_username:
+            user = User.objects.filter(username=raw_username).first()
+        record_audit(
+            action=AuditLog.Action.LOGIN,
+            outcome=AuditLog.Outcome.SUCCESS,
+            actor=user,
+            actor_type=AuditLog.ActorType.USER if user is not None else AuditLog.ActorType.SYSTEM,
+            actor_label=(getattr(user, "username", "") or raw_username or "unknown"),
+            request=request,
+            target_type=AuditLog.TargetType.AUTH,
+            target_id=getattr(user, "pk", ""),
+            target_label=getattr(user, "username", raw_username) or raw_username,
+            reason="User signed in successfully.",
+            metadata={"username": raw_username},
+        )
+        return Response(serializer.validated_data, status=status.HTTP_200_OK)
 
 
 class RefreshView(TokenRefreshView):
@@ -73,6 +114,22 @@ class RegisterView(APIView):
                 "That username or email address is already registered."
             )
 
+        record_audit(
+            action=AuditLog.Action.REGISTER,
+            outcome=AuditLog.Outcome.SUCCESS,
+            actor=user,
+            request=request,
+            target_type=AuditLog.TargetType.AUTH,
+            target_id=user.pk,
+            target_label=user.username,
+            reason="Public read-only account registered.",
+            new_value={
+                "username": user.username,
+                "email": user.email,
+                "is_staff": user.is_staff,
+                "is_superuser": user.is_superuser,
+            },
+        )
         refresh = OwnerTokenObtainPairSerializer.get_token(user)
         return Response(
             {
@@ -116,11 +173,31 @@ class PasswordResetRequestView(APIView):
         if user is not None:
             try:
                 self._send_reset_email(user)
+                record_audit(
+                    action=AuditLog.Action.PASSWORD_RESET,
+                    outcome=AuditLog.Outcome.SUCCESS,
+                    actor=user,
+                    request=request,
+                    target_type=AuditLog.TargetType.AUTH,
+                    target_id=user.pk,
+                    target_label=user.username,
+                    reason="Password reset link requested.",
+                )
             except Exception:
                 # Never leak delivery problems (or account existence) to the
                 # caller; the failure is logged for the operator instead.
                 logger.exception(
                     "Failed to send password reset email for user %s", user.pk
+                )
+                record_audit(
+                    action=AuditLog.Action.PASSWORD_RESET,
+                    outcome=AuditLog.Outcome.ERROR,
+                    actor=user,
+                    request=request,
+                    target_type=AuditLog.TargetType.AUTH,
+                    target_id=user.pk,
+                    target_label=user.username,
+                    reason="Password reset email delivery failed.",
                 )
 
         return Response({"detail": self.GENERIC_MESSAGE})
@@ -176,6 +253,16 @@ class PasswordResetConfirmView(APIView):
         user.set_password(serializer.validated_data["password"])
         user.save(update_fields=["password"])
         logger.info("Password reset completed for user %s", user.pk)
+        record_audit(
+            action=AuditLog.Action.PASSWORD_RESET,
+            outcome=AuditLog.Outcome.SUCCESS,
+            actor=user,
+            request=request,
+            target_type=AuditLog.TargetType.AUTH,
+            target_id=user.pk,
+            target_label=user.username,
+            reason="Password reset completed.",
+        )
 
         return Response(
             {

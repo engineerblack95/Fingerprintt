@@ -33,9 +33,10 @@ Three identity categories are supported everywhere (UI, emails, logs):
 9. [Sign in](#sign-in)
 10. [Verify real-time events and email](#verify-real-time-events-and-email)
 11. [Device API examples](#device-api-examples)
-12. [Production deployment](#production-deployment)
-13. [Troubleshooting](#troubleshooting)
-14. [Further documentation](#further-documentation)
+12. [Slot registry, audit trail, confirmation popups and reports](#slot-registry-audit-trail-confirmation-popups-and-reports)
+13. [Production deployment](#production-deployment)
+14. [Troubleshooting](#troubleshooting)
+15. [Further documentation](#further-documentation)
 
 ---
 
@@ -85,11 +86,12 @@ flags anything older than two minutes as `synced_from_device = true`.
 ```
 fingerprint/
 ├── backend/
-│   ├── accounts/        # owner User model, JWT login/refresh/me
-│   ├── members/         # Member + FingerprintTemplate, encryption, CRUD, enroll
-│   ├── devices/         # Device model, API-key auth, device endpoints
-│   ├── logs/            # EntryLog, stats, filters, Channels consumer, seed_demo
-│   ├── notifications/   # 3 HTML email templates + sending logic
+│   ├── accounts/        # owner User model, JWT login/refresh/me, auth audit hooks
+│   ├── audit/           # immutable AuditLog model, API, admin, record_audit()
+│   ├── members/         # Member, FingerprintSlot registry, templates, CRUD, enroll
+│   ├── devices/         # Device, DeviceCommand (target_slot), API-key auth, device endpoints
+│   ├── logs/            # EntryLog, stats, report summary, CSV/PDF reports, Channels
+│   ├── notifications/   # 3 HTML email templates + Brevo HTTPS API + settings audit
 │   ├── config/          # settings, ASGI/WSGI, root URLs, pagination, errors
 │   ├── media/           # uploaded profile photos (git-ignored)
 │   ├── manage.py
@@ -102,7 +104,7 @@ fingerprint/
 │   │   ├── components/  # layout, cards, charts, modals, tables
 │   │   ├── context/     # auth + toast providers
 │   │   ├── hooks/       # useDashboardSocket (auto-reconnect)
-│   │   ├── pages/       # Login, Dashboard, Members, Logs, Devices, 404
+│   │   ├── pages/       # Login, Dashboard, Members, Logs, Reports, Devices, Audit, 404
 │   │   └── utils/       # formatting + status constants
 │   ├── vite.config.js   # dev + preview proxy for /api, /media, /ws
 │   └── package.json
@@ -477,6 +479,89 @@ the same real-time data. The physical button path remains unchanged and
 supported.
 
 ---
+
+## Slot registry, audit trail, confirmation popups and reports
+
+These features are built on new migrations. Run them after pulling:
+
+```powershell
+cd backend
+python manage.py migrate
+```
+
+### 1. One fingerprint per AS608 slot (`FingerprintSlot`)
+
+- A new database table `members.FingerprintSlot` stores the permanent state of
+  every sensor slot (1–127): `OCCUPIED`, `RESERVED`, owner member, device,
+  command, source and timestamps.
+- Existing `Member.hardware_slot` values and historical `ENROLLED` events are
+  backfilled by migration `members.0004_backfill_fingerprint_slots`.
+- Attempting to assign, enroll or reserve a taken slot returns `HTTP 400` with:
+  `Slot N is already taken by <name>. Choose another free slot or clear that
+  person's slot first.` A reserved slot returns a clear reserved-slot message.
+- The member form shows free/taken state inline before saving; the Devices page
+  lets administrators optionally choose a target slot 1–127 (leave blank for
+  automatic next-free-slot). The firmware verifies the target slot on the
+  sensor, rejects occupied slots, and deletes the sensor template if local and
+  cloud sync both fail.
+- `GET /api/fingerprint-slots/` returns the full 1–127 slot map. Admin remote
+  enrollment can send `slot_number` (or `hardware_slot`) to reserve a specific
+  free slot; the device receives `target_slot` in its command poll.
+
+### 2. Immutable audit trail (`audit.AuditLog`)
+
+- Records actor (`USER` / `DEVICE` / `SYSTEM`), action (`CREATE`, `UPDATE`,
+  `DELETE`, `LOGIN`, `LOGIN_FAILED`, `REGISTER`, `PASSWORD_RESET`, `GRANT`,
+  `DENY`, `ENROLL_QUEUE`, `ENROLL_START`, `ENROLL_SUCCESS`, `ENROLL_FAIL`,
+  `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `COMMAND_CLAIM`,
+  `COMMAND_RESULT`, `SETTING_CHANGE`), target (`MEMBER`, `FINGERPRINT_SLOT`,
+  `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM`), outcome (`SUCCESS`,
+  `FAILURE`, `DENIED`, `ERROR`), timestamp (UTC), source IP/device/channel,
+  old → new JSON snapshots, reason and metadata.
+- Read-only API: `GET /api/audit-logs/` with filters `action`, `outcome`,
+  `actor_type`, `target_type`, `source_channel`, `actor`, `date_from`,
+  `date_to`, `search`, and pagination. Administrator/staff only.
+- New dashboard **Audit trail** page (Administration section) with filters,
+  expandable rows and old → new value panels. Audit rows are immutable; Django
+  admin also blocks add/change/delete.
+
+### 3. Dashboard “Fingerprint slots taken” card
+
+- `GET /api/dashboard/stats/` now returns `slots`:
+  `total`, `occupied`, `available`, `reserved`, `percent_used`,
+  `last_updated`, `recent` (with owner and time).
+- The dashboard shows a prominent glowing card with the large `occupied / 127`
+  count, percentage progress bar, Taken / Available / Reserved metrics and
+  recent slot activity. It refreshes automatically after live events.
+
+### 4. Big live confirmation popups
+
+- Live WebSocket events trigger a centered, high-contrast animated overlay:
+  `ACCESS GRANTED — MEMBER ENTERED` (green),
+  `VISITOR ACCESS — VISITOR ENTERED` (blue),
+  `SECURITY ALERT — INTRUDER DETECTED` (red, pulsing/shaking),
+  `ENROLLMENT COMPLETE — FINGERPRINT ENROLLED` (amber).
+- Bold typography, name/location/time/slot details, auto-dismiss countdown
+  (~6 seconds), manual close button, queue for rapid events, reduced-motion
+  support and `role="alert"`.
+
+### 5. Professional Reports page
+
+- New endpoint: `GET /api/logs/report-summary/` returns generated timestamp,
+  timezone, total, status breakdown, device breakdown, live/buffered counts,
+  date range, slot occupancy and applied filters.
+- Reports page now includes summary cards, metadata header, filters (dates,
+  activity type, device, search), a live preview table of the latest matching
+  events, a “what every report field means” guide, status legend and upgraded
+  export cards.
+- CSV export now includes: Timestamp (local + timezone), Timestamp (UTC),
+  Status, Access result/description, Person, Username, Role, Phone, Email,
+  Device, Device ID, Hardware slot, Source and Notification status.
+- PDF export now includes: branded title, generated time, timezone, applied
+  filter summary, summary statistics table, status legend, detailed event table
+  (timestamp, status, person/username, role, contact, device, source, slot,
+  description), truncation notice at 3,000 rows and page-numbered footer.
+- Exports remain administrator-only and always match the selected filters.
 
 ## Production deployment
 

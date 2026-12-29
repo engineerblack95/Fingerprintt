@@ -111,11 +111,17 @@ export const membersApi = {
   update: (id, formData) => api.patch(`/members/${id}/`, formData),
   remove: (id) => api.delete(`/members/${id}/`),
   enroll: (id, payload = {}) => api.post(`/members/${id}/enroll/`, payload),
+  slots: () => api.get('/fingerprint-slots/'),
 };
 
 export const logsApi = {
   list: (params) => api.get('/logs/', { params }),
   export: (params) => api.get('/logs/export/', { params, responseType: 'blob' }),
+  reportSummary: (params) => api.get('/logs/report-summary/', { params }),
+};
+
+export const auditApi = {
+  list: (params) => api.get('/audit-logs/', { params }),
 };
 
 export const devicesApi = {

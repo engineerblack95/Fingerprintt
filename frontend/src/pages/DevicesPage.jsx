@@ -46,12 +46,38 @@ function DeviceCard({
   members,
   selectedMemberId,
   onMemberChange,
+  targetSlot,
+  onTargetSlotChange,
+  slotRows,
   onEnroll,
   enrolling,
 }) {
   const online = device.is_online;
   const enrollment = device.remote_enrollment;
   const enrollmentActive = ACTIVE_ENROLLMENT_STATUSES.has(enrollment?.status);
+  const selectedMember = members.find(
+    (member) => String(member.id) === String(selectedMemberId || ''),
+  );
+  const slotNumber = targetSlot === '' ? null : Number(targetSlot);
+  const slotInfo = slotNumber
+    ? slotRows.find((row) => row.slot_number === slotNumber)
+    : null;
+  const slotTaken =
+    slotInfo &&
+    slotInfo.status !== 'FREE' &&
+    String(slotInfo.member_id || '') !== String(selectedMember?.id || '');
+  const memberAlreadyEnrolled = Boolean(selectedMember?.hardware_slot);
+  const enrollBlockedReason = memberAlreadyEnrolled
+    ? `${selectedMember.full_name} already has a fingerprint in slot ${selectedMember.hardware_slot}.`
+    : slotTaken
+      ? `Slot ${slotNumber} is ${
+          slotInfo.status === 'RESERVED'
+            ? 'reserved for an active enrollment'
+            : slotInfo.member_name
+              ? `already taken by ${slotInfo.member_name}`
+              : 'already occupied by an unassigned fingerprint'
+        }.`
+      : '';
 
   return (
     <article className={`device-card ${online ? 'device-online' : 'device-offline'}`}>
@@ -106,15 +132,36 @@ function DeviceCard({
               ))}
             </select>
           </label>
+          <label className="enroll-assign-label">
+            <span>Target sensor slot (optional)</span>
+            <input
+              type="number"
+              min="1"
+              max="127"
+              className={`input ${slotTaken ? 'input-error' : ''}`}
+              value={targetSlot}
+              onChange={(event) => onTargetSlotChange(event.target.value)}
+              placeholder="Auto — next free slot"
+              disabled={enrolling || enrollmentActive}
+            />
+            {enrollBlockedReason ? (
+              <span className="field-error">{enrollBlockedReason}</span>
+            ) : (
+              <span className="field-hint">
+                Leave blank to use the next free AS608 slot, or choose a free slot 1–127.
+              </span>
+            )}
+          </label>
           <button
             type="button"
             className="btn btn-primary enroll-btn-main"
             onClick={() => onEnroll(device)}
-            disabled={enrolling || enrollmentActive}
+            disabled={enrolling || enrollmentActive || Boolean(enrollBlockedReason)}
             title={
-              online
+              enrollBlockedReason ||
+              (online
                 ? 'Triggers the same fingerprint enrollment as the device button. Place the finger on the sensor twice.'
-                : 'The device is offline; the command will run when it reconnects before it expires.'
+                : 'The device is offline; the command will run when it reconnects before it expires.')
             }
           >
             {enrolling ? <Spinner size={20} /> : <Fingerprint size={22} />}
@@ -153,6 +200,8 @@ export function DevicesPage() {
   const [devices, setDevices] = useState([]);
   const [members, setMembers] = useState([]);
   const [selectedMemberId, setSelectedMemberId] = useState('');
+  const [targetSlot, setTargetSlot] = useState('');
+  const [slotRows, setSlotRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
@@ -183,8 +232,17 @@ export function DevicesPage() {
     loadDevices();
   }, [loadDevices, refreshKey]);
 
+  const refreshSlots = useCallback(async () => {
+    try {
+      const { data } = await membersApi.slots();
+      setSlotRows(data.slots || []);
+    } catch {
+      // Keep the last known slot map; the server still enforces conflicts.
+    }
+  }, []);
+
   useEffect(() => {
-    if (!isAdmin) return;
+    if (!isAdmin) return undefined;
     let cancelled = false;
     membersApi
       .list({ page_size: 100, is_active: 'true' })
@@ -193,6 +251,14 @@ export function DevicesPage() {
       })
       .catch(() => {
         if (!cancelled) setMembers([]);
+      });
+    membersApi
+      .slots()
+      .then(({ data }) => {
+        if (!cancelled) setSlotRows(data.slots || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSlotRows([]);
       });
     return () => {
       cancelled = true;
@@ -214,9 +280,9 @@ export function DevicesPage() {
   const handleEnroll = async (device) => {
     setEnrollingId(device.id);
     try {
-      const { data } = await devicesApi.enroll(device.id, {
-        member_id: selectedMemberId || null,
-      });
+      const payload = { member_id: selectedMemberId || null };
+      if (targetSlot !== '') payload.slot_number = Number(targetSlot);
+      const { data } = await devicesApi.enroll(device.id, payload);
       toast.success(data.detail || 'Remote enrollment command queued.');
       if (data.command) {
         setDevices((current) =>
@@ -226,8 +292,10 @@ export function DevicesPage() {
         );
       }
       loadDevices({ silent: true });
+      refreshSlots();
     } catch (enrollError) {
       toast.error(getErrorMessage(enrollError, 'Could not queue remote enrollment.'));
+      refreshSlots();
     } finally {
       setEnrollingId(null);
     }
@@ -306,6 +374,9 @@ export function DevicesPage() {
               members={members}
               selectedMemberId={selectedMemberId}
               onMemberChange={setSelectedMemberId}
+              targetSlot={targetSlot}
+              onTargetSlotChange={setTargetSlot}
+              slotRows={slotRows}
               onEnroll={handleEnroll}
               enrolling={enrollingId === device.id}
             />

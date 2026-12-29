@@ -116,6 +116,7 @@ urlpatterns = [
     path("api/", include("members.urls")),
     path("api/", include("devices.urls")),
     path("api/", include("logs.urls")),
+    path("api/", include("audit.urls")),
     path("api/device/", include("devices.device_urls")),
 ]
 

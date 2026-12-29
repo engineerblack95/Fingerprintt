@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ImageUp, Loader2, UserPlus, X } from 'lucide-react';
+import { Fingerprint, ImageUp, Loader2, UserPlus, X } from 'lucide-react';
 
 import { getErrorMessage, getFieldErrors, membersApi } from '../api/client';
 import { useToast } from '../context/ToastContext';
@@ -31,7 +31,24 @@ export function MemberForm({ open, member, onClose, onSaved }) {
   const [errors, setErrors] = useState({});
   const [generalError, setGeneralError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [slots, setSlots] = useState([]);
   const isEdit = Boolean(member);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    let active = true;
+    membersApi
+      .slots()
+      .then(({ data }) => {
+        if (active) setSlots(data.slots || []);
+      })
+      .catch(() => {
+        if (active) setSlots([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -85,6 +102,21 @@ export function MemberForm({ open, member, onClose, onSaved }) {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
+  const selectedSlotNumber = form.hardware_slot === '' ? null : Number(form.hardware_slot);
+  const selectedSlot = selectedSlotNumber
+    ? slots.find((row) => row.slot_number === selectedSlotNumber)
+    : null;
+  const selectedSlotTaken =
+    selectedSlot &&
+    selectedSlot.status !== 'FREE' &&
+    String(selectedSlot.member_id || '') !== String(member?.id || '');
+  const selectedSlotLabel =
+    selectedSlot?.status === 'RESERVED'
+      ? 'reserved for an active enrollment command'
+      : selectedSlot?.member_name
+        ? `taken by ${selectedSlot.member_name}`
+        : 'already occupied by an unassigned fingerprint';
+
   const validate = () => {
     const next = {};
     if (!form.username.trim()) next.username = 'Username is required.';
@@ -103,6 +135,8 @@ export function MemberForm({ open, member, onClose, onSaved }) {
       const slot = Number(form.hardware_slot);
       if (!Number.isInteger(slot) || slot < 1 || slot > 127) {
         next.hardware_slot = 'Use a sensor slot between 1 and 127.';
+      } else if (selectedSlotTaken) {
+        next.hardware_slot = `Slot ${slot} is already ${selectedSlotLabel}. Choose another free slot or clear that person's slot first.`;
       }
     }
     return next;
@@ -289,8 +323,19 @@ export function MemberForm({ open, member, onClose, onSaved }) {
             />
             <span className="field-hint">
               Optional. Link this person to the AS608 slot holding their finger so the
-              terminal can show the correct role.
+              terminal can show the correct role. Each slot can belong to only one
+              person.
             </span>
+            {selectedSlotNumber && selectedSlot ? (
+              <span className={`slot-check ${selectedSlotTaken ? 'slot-check-taken' : 'slot-check-free'}`}>
+                <Fingerprint size={13} />
+                {selectedSlotTaken
+                  ? `Slot ${selectedSlotNumber} is ${selectedSlotLabel}.`
+                  : selectedSlot.status === 'FREE'
+                    ? `Slot ${selectedSlotNumber} is free.`
+                    : `Slot ${selectedSlotNumber} is currently assigned to you.`}
+              </span>
+            ) : null}
             {errors.hardware_slot ? (
               <span className="field-error">{firstError(errors.hardware_slot)}</span>
             ) : null}
