@@ -1,10 +1,14 @@
 from django.contrib import admin
 
+from audit.admin import AuditedAdminMixin
+from audit.models import AuditLog
+
 from .models import EntryLog
 
 
 @admin.register(EntryLog)
-class EntryLogAdmin(admin.ModelAdmin):
+class EntryLogAdmin(AuditedAdminMixin, admin.ModelAdmin):
+    audit_target_type = AuditLog.TargetType.ENTRY_LOG
     list_display = (
         "timestamp",
         "status",

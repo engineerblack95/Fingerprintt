@@ -1,10 +1,14 @@
 from django.contrib import admin
 
+from audit.admin import AuditedAdminMixin
+from audit.models import AuditLog
+
 from .models import Device, DeviceCommand
 
 
 @admin.register(Device)
-class DeviceAdmin(admin.ModelAdmin):
+class DeviceAdmin(AuditedAdminMixin, admin.ModelAdmin):
+    audit_target_type = AuditLog.TargetType.DEVICE
     list_display = ("device_id", "location_name", "is_online", "last_seen_at", "created_at")
     list_filter = ("is_online",)
     search_fields = ("device_id", "location_name")
@@ -12,7 +16,8 @@ class DeviceAdmin(admin.ModelAdmin):
 
 
 @admin.register(DeviceCommand)
-class DeviceCommandAdmin(admin.ModelAdmin):
+class DeviceCommandAdmin(AuditedAdminMixin, admin.ModelAdmin):
+    audit_target_type = AuditLog.TargetType.COMMAND
     list_display = (
         "id",
         "device",

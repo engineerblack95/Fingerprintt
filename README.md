@@ -489,7 +489,9 @@ dev-server/ASGI worker threads cannot exhaust PostgreSQL's connection limit.
 
 ## Slot registry, audit trail, confirmation popups and reports
 
-These features are built on new migrations. Run them after pulling:
+These features are built on new migrations (including `audit.0002`/`audit.0003`
+for live admin auditing and backfilling existing Django admin history). Run
+them after pulling:
 
 ```powershell
 cd backend
@@ -522,15 +524,28 @@ python manage.py migrate
   `DENY`, `ENROLL_QUEUE`, `ENROLL_START`, `ENROLL_SUCCESS`, `ENROLL_FAIL`,
   `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `COMMAND_CLAIM`,
   `COMMAND_RESULT`, `SETTING_CHANGE`), target (`MEMBER`, `FINGERPRINT_SLOT`,
-  `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM`), outcome (`SUCCESS`,
-  `FAILURE`, `DENIED`, `ERROR`), timestamp (UTC), source IP/device/channel,
-  old → new JSON snapshots, reason and metadata.
+  `DEVICE`, `COMMAND`, `ENTRY_LOG`, `USER`, `SETTING`, `AUTH`, `SYSTEM`),
+  outcome (`SUCCESS`, `FAILURE`, `DENIED`, `ERROR`), timestamp (UTC), source
+  IP/device/channel, old → new JSON snapshots, reason and metadata.
+- Every write path is covered: dashboard/API events, device scans, enrollment,
+  slots, settings, and **Django admin changes** (entry logs, members, devices,
+  commands, fingerprint templates and user accounts) through an audited-admin
+  mixin. Password hashes and encrypted fingerprint template bytes are never
+  stored in snapshots. Migration `audit.0002_auditlog_target_type_choices`
+  adds the `ENTRY_LOG` / `USER` target types, and
+  `audit.0003_backfill_django_admin_actions` imports earlier Django admin
+  history into the audit trail.
 - Read-only API: `GET /api/audit-logs/` with filters `action`, `outcome`,
   `actor_type`, `target_type`, `source_channel`, `actor`, `date_from`,
   `date_to`, `search`, and pagination. Administrator/staff only. Date filters
   include the whole selected day (local server timezone), and search matches
   actor/username, action, outcome, target, reason, device id, IP and source
   channel.
+- **Real-time updates:** new audit rows broadcast over the admin-only
+  `ws(s)://<backend>/ws/audit/?token=...` WebSocket (`audit_event` message,
+  non-staff users rejected with `4403`). The Audit trail page listens live,
+  shows a Live pill, also refreshes silently every 20 s as a fallback, and
+  keeps all active filters/pagination applied.
 - New dashboard **Audit trail** page (Administration section) with filters,
   expandable rows and old → new value panels. Audit rows are immutable; Django
   admin also blocks add/change/delete.

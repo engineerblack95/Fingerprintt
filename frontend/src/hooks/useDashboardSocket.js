@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { getBackendBaseUrl } from '../utils/constants';
 
-function buildSocketUrl(token) {
+export function buildSocketUrl(token, socketPath = '/ws/dashboard/') {
   const configured = String(import.meta.env.VITE_WS_URL || '').trim();
   let base = configured;
 
@@ -11,11 +11,11 @@ function buildSocketUrl(token) {
       // The static frontend host cannot proxy WebSockets (Vercel rewrites are
       // HTTP-only), so connect straight to the Django/Daphne service. Deriving
       // it from the backend URL keeps this correct without extra settings.
-      base = `${getBackendBaseUrl().replace(/^http/, 'ws')}/ws/dashboard/`;
+      base = `${getBackendBaseUrl().replace(/^http/, 'ws')}${socketPath}`;
     } else {
       // Vite proxies /ws to Django in development.
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      base = `${protocol}//${window.location.host}/ws/dashboard/`;
+      base = `${protocol}//${window.location.host}${socketPath}`;
     }
   }
 

@@ -1138,7 +1138,7 @@ JSON `old_value` / `new_value` / `metadata`.
 | `action` | exact action code, e.g. `GRANT`, `SLOT_CONFLICT`, `LOGIN_FAILED` |
 | `outcome` | `SUCCESS`, `FAILURE`, `DENIED`, `ERROR` |
 | `actor_type` | `USER`, `DEVICE`, `SYSTEM` |
-| `target_type` | `MEMBER`, `FINGERPRINT_SLOT`, `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM` |
+| `target_type` | `MEMBER`, `FINGERPRINT_SLOT`, `DEVICE`, `COMMAND`, `ENTRY_LOG`, `USER`, `SETTING`, `AUTH`, `SYSTEM` |
 | `source_channel` | `WEB_DASHBOARD`, `DEVICE_API`, `DJANGO_ADMIN`, `SYSTEM`, `API` |
 | `actor` | matches actor label, username or source device id |
 | `date_from` / `date_to` | ISO date or datetime bounds; date-only `date_to` includes the entire day in the server timezone |
@@ -1215,6 +1215,12 @@ WebSocket handshake. Always use `wss://` in production.
 
 For `UNKNOWN`, `member` is `null`. The dashboard renders only
 `UNKNOWN PERSON DETECTED`, the location and the time.
+
+**Audit WebSocket:** `ws(s)://<host>/ws/audit/?token=<access-token>` is
+available only to staff/superusers (others are closed with `4403`). After a
+successful connection it sends `connection_established`; every new audit row is
+pushed as a full serialized audit payload with `"type": "audit_event"`.
+Application-level `{"type": "ping"}` receives `{"type": "pong"}`.
 
 **Keepalive**
 
@@ -1348,7 +1354,9 @@ src/
   and admin-only CSV/PDF export buttons matching the active filters.
 - The admin-only Audit trail page (`/audit`, guarded by `AdminRoute`) lists
   `/api/audit-logs/` with filters, expandable rows and old → new JSON panels.
-  Public read-only accounts are redirected away and receive `403` from the API.
+  It connects to `/ws/audit/` for immediate row updates (Live pill) and also
+  silently refreshes every 20 s as a fallback. Public read-only accounts are
+  redirected away and receive `403` from the API.
 - Member form loads `/api/fingerprint-slots/` to show whether a chosen slot is
   free, taken by someone else or reserved, and blocks taken slots client-side
   before the server also rejects them. Devices page shows an optional explicit
@@ -1427,6 +1435,12 @@ quickly and vendor code caches independently.
 - Audit writes go through `audit.services.record_audit()`, which normalises
   actors (device principals are recorded as `DEVICE`, never as a `User` FK)
   and never raises into the business transaction.
+- Django admin changes to entry logs, members, devices, commands, templates and
+  user accounts are recorded by `AuditedAdminMixin` (`DJANGO_ADMIN` channel)
+  with old → new snapshots; sensitive fields (`password`, `template_data`) are
+  excluded. Admin sign-in success/failure is also audited.
+- New audit rows are pushed after commit to the admin-only `/ws/audit/` group;
+  read-only accounts are rejected with close code `4403`.
 - Audit access is administrator/staff only; public read-only accounts receive
   `403` and are redirected away from `/audit` in the dashboard.
 
@@ -1611,7 +1625,8 @@ python manage.py send_test_email
 | `Slot N is reserved for an active enrollment command` | A remote enrollment is pending/delivered for that slot | Wait for the command to complete/expire (`DEVICE_COMMAND_TTL_SECONDS`) or pick another slot |
 | Device shows `Slot taken / Enrollment blocked` | Sensor or server rejected the target slot (409 or occupied on sensor) | Use a free slot; the firmware deleted the unsaved template |
 | `no such table: members_fingerprintslot` / `audit_auditlog` / `target_slot` | Pending migrations on the server | Run `python manage.py migrate` and redeploy |
-| Audit page empty or `403` | Account is not staff/superuser, or events happened before deploying the audit migration | Sign in as an administrator; audit rows exist only for actions after deployment |
+| Audit page empty or `403` | Account is not staff/superuser, or events happened before deploying the audit migration | Sign in as an administrator and run `python manage.py migrate` so `audit.0002`/`audit.0003` apply and existing Django admin history is backfilled |
+| Django admin changes do not appear in Audit trail | Backend running old code before the audited-admin mixin, or pending migrations | Pull/deploy the latest backend, run `python manage.py migrate`, restart Django, and keep the Audit trail page open (it updates live via `/ws/audit/` and refreshes silently as fallback) |
 | Live confirmation card does not appear | No events exist yet, or the user dismissed it and no newer event has arrived | The card is seeded from the newest log row on load and replaced immediately by live WebSocket events; click Refresh to restore the latest event |
 | Audit date filter returns nothing | Was previously excluding the selected \"To date\" day | Fixed: date-only bounds now include the whole day; update/redeploy the backend and use `Reset filters` |
 | Reports PDF truncated | More than 3,000 matching rows | Narrow the filters or use CSV for the full history |
@@ -1629,7 +1644,8 @@ python manage.py send_test_email
       `DJANGO_SECURE_COOKIES=True`
 - [ ] Redis channel layer (`REDIS_URL`) for multiple workers
 - [ ] Run `python manage.py migrate` after pulling the slot registry, audit
-      trail, and device `target_slot` migrations
+      trail (`audit.0001`–`audit.0003` including Django admin backfill), and
+      device `target_slot` migrations
 - [ ] Confirm audit logs are accessible only to administrators (read-only
       accounts redirected from `/audit` and `403` from `/api/audit-logs/`)
 - [ ] Confirm firmware includes `target_slot` handling, duplicate-finger guard
@@ -1699,28 +1715,42 @@ python manage.py send_test_email
 ### 15.2 Immutable audit trail
 
 - New app `backend/audit/` (`AuditLog`, `record_audit()`, read-only serializer,
-  viewset, URLs, read-only admin, migration `audit.0001_initial`).
+  viewset, URLs, read-only admin, migrations `audit.0001_initial`,
+  `audit.0002_auditlog_target_type_choices` and
+  `audit.0003_backfill_django_admin_actions`).
 - Recorded events include:
   - Authentication: login success (`LOGIN`), failed login (`LOGIN_FAILED`),
-    account registration (`REGISTER`), password reset requests/completions.
+    account registration (`REGISTER`), password reset requests/completions,
+    Django admin sign-in success/failure.
   - Members: create/update/delete snapshots, template enrollment queue.
   - Slots: occupation, release, conflicts, remote reservation.
   - Devices: access grants/denials from device events, command claim, command
     result success/failure, enrollment success/failure.
+  - Django admin: add/update/delete of entry logs, members, devices, device
+    commands, fingerprint templates and user accounts via `AuditedAdminMixin`
+    (with old → new snapshots; password hashes and template bytes excluded).
   - Settings: Brevo API key install/removal and deployment test email
     outcomes (key values are never stored; only fingerprints/source metadata).
+- Migration `audit.0003_backfill_django_admin_actions` imports pre-existing
+  Django admin `LogEntry` history (entry logs, members, roles, accounts, etc.)
+  into `AuditLog` so earlier admin operations become visible immediately.
 - Each row stores actor type/user/label, action, target type/id/label, outcome,
   UTC timestamp, source IP/device/channel, old/new JSON values, reason and
   metadata. `record_audit()` catches and logs its own failures so audit errors
   never break a scan, enrollment or dashboard request; it also normalises
   device principals so they are stored as `actor_type=DEVICE` rather than a
   `User` foreign key.
+- `record_audit()` schedules an `audit_event` group broadcast on
+  `transaction.on_commit`; the new administrator-only `AuditConsumer`
+  (`/ws/audit/`) rejects non-staff accounts with code `4403`.
 - `GET /api/audit-logs/` supports action/outcome/actor/target/channel/date/
   search filters and pagination. Staff/superusers only; public read-only
   accounts receive `403`.
 - Frontend `/audit` page (`AuditTrailPage.jsx`) is wrapped in `AdminRoute`,
   linked in the sidebar Administration section, and shows filterable,
-  expandable rows with old → new value and metadata panels.
+  expandable rows with old → new value and metadata panels. `useAuditSocket`
+  subscribes to `/ws/audit/` for immediate updates (Live pill), with a silent
+  20-second polling fallback; active filters and pagination are preserved.
 - Django admin `AuditLogAdmin` blocks add/change/delete for all users.
 
 ### 15.3 Dashboard slot-count card
@@ -1789,15 +1819,19 @@ cd backend
 python manage.py test audit members logs devices
 ```
 
-Covers audit immutability/permissions/filters, login audit, slot registry
+Covers audit immutability/permissions/filters, login audit, Django admin
+action auditing and sensitive-field snapshot exclusion, slot registry
 conflicts/reservations/release, explicit target-slot remote enrollment, device
 `ENROLLED` 409 handling, grant/deny audits, dashboard slot summary, report
 summary and CSV/PDF exports. Existing `accounts`, `config`, `notifications`,
 `devices` tests remain in place.
 
 After deploying the backend, run `python manage.py migrate` (or let the host
-release step run it) before using the new slot/audit fields. The dashboard
-requires no new environment variables.
+release step run it) before using the new slot/audit fields. The audit backfill
+migration (`audit.0003_backfill_django_admin_actions`) also runs then and makes
+past Django admin actions visible on the Audit trail page. The dashboard
+requires no new environment variables; live audit updates reuse the existing
+ASGI/Channels WebSocket service (`/ws/audit/`).
 
 ---
 

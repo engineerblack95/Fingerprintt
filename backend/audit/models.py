@@ -37,6 +37,8 @@ class AuditLog(models.Model):
         FINGERPRINT_SLOT = "FINGERPRINT_SLOT", "Fingerprint slot"
         DEVICE = "DEVICE", "Device"
         COMMAND = "COMMAND", "Device command"
+        ENTRY_LOG = "ENTRY_LOG", "Entry log"
+        USER = "USER", "User account"
         SETTING = "SETTING", "Setting"
         AUTH = "AUTH", "Authentication"
         SYSTEM = "SYSTEM", "System"

@@ -6,6 +6,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 
 from .models import AuditLog
@@ -52,6 +53,30 @@ def _json_safe(value):
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return str(value)
+
+
+SENSITIVE_FIELD_NAMES = {"password", "template_data"}
+
+
+def snapshot_instance(instance, exclude=()) -> dict:
+    """JSON-safe snapshot of a model instance for old/new audit values.
+
+    Security-sensitive or binary fields (password hashes, encrypted fingerprint
+    template bytes) are always skipped.
+    """
+    excluded = set(exclude) | SENSITIVE_FIELD_NAMES
+    snapshot = {}
+    for field in instance._meta.concrete_fields:
+        if field.name in excluded or field.attname in excluded:
+            continue
+        try:
+            value = field.value_from_object(instance)
+        except Exception:  # pragma: no cover - defensive snapshot
+            continue
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            continue
+        snapshot[field.name] = _json_safe(value)
+    return snapshot
 
 
 def client_ip(request) -> str:
@@ -136,7 +161,7 @@ def record_audit(
         channel = source_channel or source_channel_for(request)
         ip = source_ip or client_ip(request)
 
-        return AuditLog.objects.create(
+        row = AuditLog.objects.create(
             timestamp=timezone.now(),
             actor_type=actor_type,
             actor_user=user,
@@ -154,6 +179,20 @@ def record_audit(
             reason=str(reason or "")[:500],
             metadata=_json_safe(metadata),
         )
+        transaction.on_commit(lambda log_id=row.pk: _broadcast_created(log_id))
+        return row
     except Exception:  # pragma: no cover - audit guard
         logger.exception("Could not write audit log for action %s", action)
         return None
+
+
+def _broadcast_created(log_id: int) -> None:
+    try:
+        row = AuditLog.objects.filter(pk=log_id).first()
+        if row is None:
+            return
+        from .realtime import broadcast_audit
+
+        broadcast_audit(row)
+    except Exception:  # pragma: no cover - side-effect guard
+        logger.exception("Could not broadcast audit log %s", log_id)

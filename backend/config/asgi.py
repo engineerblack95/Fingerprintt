@@ -14,8 +14,14 @@ from channels.routing import ProtocolTypeRouter, URLRouter  # noqa: E402
 from channels.security.websocket import OriginValidator  # noqa: E402
 from django.conf import settings  # noqa: E402
 
+from audit.routing import websocket_urlpatterns as audit_websocket_urlpatterns  # noqa: E402
 from logs.middleware import JWTAuthMiddleware  # noqa: E402
-from logs.routing import websocket_urlpatterns  # noqa: E402
+from logs.routing import websocket_urlpatterns as dashboard_websocket_urlpatterns  # noqa: E402
+
+websocket_urlpatterns = [
+    *dashboard_websocket_urlpatterns,
+    *audit_websocket_urlpatterns,
+]
 
 
 def _origin(url: str) -> str:

@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 
 import { auditApi, getErrorMessage } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { useAuditSocket } from '../hooks/useAuditSocket';
 import { PAGE_SIZE } from '../utils/constants';
 import { formatDateTime, timeAgo } from '../utils/format';
 import { PageHeader } from '../components/PageHeader';
@@ -63,6 +65,8 @@ const TARGET_OPTIONS = [
   { value: 'FINGERPRINT_SLOT', label: 'Fingerprint slot' },
   { value: 'DEVICE', label: 'Device' },
   { value: 'COMMAND', label: 'Device command' },
+  { value: 'ENTRY_LOG', label: 'Entry log' },
+  { value: 'USER', label: 'User account' },
   { value: 'SETTING', label: 'Setting' },
   { value: 'AUTH', label: 'Authentication' },
   { value: 'SYSTEM', label: 'System' },
@@ -137,6 +141,7 @@ function AuditValuePanel({ log }) {
 }
 
 export function AuditTrailPage() {
+  const { accessToken } = useAuth();
   const [logs, setLogs] = useState([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(1);
@@ -147,6 +152,7 @@ export function AuditTrailPage() {
   const [error, setError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const requestIdRef = useRef(0);
+  const liveRefreshTimerRef = useRef(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -159,10 +165,10 @@ export function AuditTrailPage() {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  const loadAudit = useCallback(async () => {
+  const loadAudit = useCallback(async ({ silent = false } = {}) => {
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError('');
     try {
       const params = { page, page_size: PAGE_SIZE };
@@ -177,13 +183,44 @@ export function AuditTrailPage() {
       if (requestId !== requestIdRef.current) return;
       setError(getErrorMessage(loadError, 'Could not load the audit trail.'));
     } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
+      if (requestId === requestIdRef.current && !silent) setLoading(false);
     }
   }, [page, filters]);
 
   useEffect(() => {
     loadAudit();
   }, [loadAudit, refreshKey]);
+
+  const scheduleLiveRefresh = useCallback(() => {
+    window.clearTimeout(liveRefreshTimerRef.current);
+    liveRefreshTimerRef.current = window.setTimeout(() => {
+      loadAudit({ silent: true });
+    }, 180);
+  }, [loadAudit]);
+
+  const { status: auditSocketStatus } = useAuditSocket({
+    token: accessToken,
+    onEvent: scheduleLiveRefresh,
+    enabled: Boolean(accessToken),
+  });
+
+  // Fallback refresh in case the WebSocket is temporarily unavailable.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      loadAudit({ silent: true });
+    }, 20000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(liveRefreshTimerRef.current);
+    };
+  }, [loadAudit]);
+
+  const liveLabel = {
+    connected: 'Live',
+    connecting: 'Connecting',
+    reconnecting: 'Reconnecting',
+    disconnected: 'Offline',
+  }[auditSocketStatus];
 
   const updateFilter = (name, value) => {
     setFilters((current) => ({ ...current, [name]: value }));
@@ -209,6 +246,17 @@ export function AuditTrailPage() {
             <span className="access-pill">
               <ShieldCheck size={14} /> Admin only
             </span>
+            <span
+              className={`live-pill live-${
+                auditSocketStatus === 'connected'
+                  ? 'connected'
+                  : auditSocketStatus === 'disconnected'
+                    ? 'disconnected'
+                    : 'connecting'
+              }`}
+            >
+              <span className="live-dot" /> {liveLabel}
+            </span>
             <button
               type="button"
               className="btn btn-ghost"
@@ -221,7 +269,7 @@ export function AuditTrailPage() {
         }
       />
 
-      <ErrorBanner message={error} onRetry={loadAudit} />
+      <ErrorBanner message={error} onRetry={() => loadAudit()} />
 
       <section className="card filter-card">
         <div className="filter-row">
