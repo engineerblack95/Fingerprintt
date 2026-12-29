@@ -1333,13 +1333,14 @@ src/
   slow response from an older filter cannot overwrite newer results.
 - Dashboard stats are refetched when a WebSocket event arrives (throttled) and
   the live feed is updated locally.
-- The Dashboard places `AccessConfirmationPopup` immediately above
-  `SlotOccupancyCard`: live events render an in-flow app-window card with three
-  title-bar dots and a large animated circular medallion. Deep green
-  `ACCESS GRANTED`, deep blue `VISITOR ENTERED`, deep red `INTRUDER DETECTED`
-  and amber `FINGERPRINT ENROLLED`, each with oversized bold white uppercase
-  headline, name/slot/location/time, pulsing rings, spring pop-in, ~9 s
-  countdown bar, manual close, rapid-event queue, `role="alert"` and
+- The Dashboard places `AccessConfirmationPopup` at the top of the page (above
+  the stats grid and `SlotOccupancyCard`). Live events render one large
+  white payment-confirmation-style card with a tone-colored top accent, a big
+  animated filled circle (green/blue check or red X), eyebrow, bold headline,
+  explanatory subtitle, and a tinted profile panel beneath it containing the
+  person's photo/initials/placeholder, role badge, name, username, phone,
+  email, sensor slot, device and time. It pops in with spring/halo animations,
+  ~10 s countdown, manual close, rapid-event queue, `role="alert"` and
   reduced-motion fallback.
 - The Reports page loads `/api/logs/report-summary/` plus a 10-row preview,
   exposes date/status/device/search filters, summary cards, field definitions,
@@ -1733,19 +1734,23 @@ python manage.py send_test_email
 ### 15.4 Big live confirmation cards
 
 - `AccessConfirmationPopup.jsx` listens to live dashboard WebSocket events and
-  renders a large app-window-style confirmation card directly above the
-  “Fingerprint slots taken” card on `DashboardPage` (in-flow, not a fixed
-  overlay):
-  - **Deep green** `ACCESS GRANTED` for members, with a big check medallion.
-  - **Deep blue** `VISITOR ENTERED`, with a visitor medallion.
-  - **Deep red** `INTRUDER DETECTED`, with a shield-alert medallion and shake.
-  - **Deep amber** `FINGERPRINT ENROLLED`, with a fingerprint medallion.
-- The card mimics the reference app-window design: rounded 32 px frame, top
-  bar with green/yellow/red dots and label, large animated circular medallion
-  (170–224 px) with layered glow/rings, oversized bold white uppercase
-  headline, person name, slot/location/time pills and a draining countdown bar
-  (~9 seconds). It replays its spring/pop animation for every new event, keeps
-  a queue for rapid scans, offers manual close, uses `role="alert"`/
+  renders one large payment-confirmation-style card at the top of
+  `DashboardPage` (above the stats grid and the “Fingerprint slots taken”
+  card):
+  - **Green** filled circle with thick check — `Access granted successfully`
+    for members, with role-aware profile panel.
+  - **Blue** filled circle with thick check — `Visitor entry confirmed`.
+  - **Red** filled circle with an **X** — `Intruder detected`, message that
+    access was denied and an unknown-person placeholder instead of a photo.
+  - **Amber** filled circle with fingerprint icon — `Fingerprint enrolled
+    successfully`.
+- The card combines the confirmation template (big animated circle, pulsing
+  halos, eyebrow, bold headline, subtitle) and person details (photo/initials,
+  role badge, full name, username, phone, email, sensor slot, device and
+  timestamp) inside a single white rounded card with a tone-colored top accent
+  and tinted profile panel. It replays its spring/pop/halo animation for each
+  event, stays visible for ~10 seconds with a draining progress bar, keeps a
+  queue for rapid scans, offers manual close, uses `role="alert"`/
   `aria-live="assertive"` and respects `prefers-reduced-motion`. Initial
   page-load history does not trigger cards; only live WebSocket events do.
 

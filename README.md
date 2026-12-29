@@ -539,18 +539,21 @@ python manage.py migrate
 
 ### 4. Big live confirmation cards
 
-- Live WebSocket events appear immediately as a large app-window-style card
-  **above the “Fingerprint slots taken” card** on the dashboard (in page flow,
-  not a blocking overlay): deep green **ACCESS GRANTED**, deep blue
-  **VISITOR ENTERED**, deep red **INTRUDER DETECTED** and amber
+- Live WebSocket events appear immediately at the **top of the dashboard** as a
+  single large animating payment-confirmation-style card, above the stats and
+  the “Fingerprint slots taken” card: green circle with thick check for
+  **ACCESS GRANTED**, blue circle with check for **VISITOR ENTERED**, red
+  circle with an **X** for **INTRUDER DETECTED**, and amber for
   **FINGERPRINT ENROLLED**.
-- Each card has a window title bar with three dots, a large animated circular
-  medallion containing the matching success/visitor/alert/enrollment icon,
-  oversized bold white uppercase headline, person name, sensor slot, device
-  location and time. Rings pulse around the medallion, the card pops in with a
-  spring animation, and a countdown bar drains over ~9 seconds.
-- Manual close button, queue for rapid events, `role="alert"`, reduced-motion
-  support and automatic replay of the animation for every new event.
+- The top section shows the large circle, confirmation eyebrow, bold success
+  headline and explanatory subtitle. Below it, inside the same card, a tinted
+  profile panel shows the person's photo (or initials/unknown placeholder),
+  role badge, name, username, phone, email, sensor slot, device location and
+  detection time.
+- The card pops in with spring/halo animations, replays for each new event,
+  stays visible for ~10 seconds with a draining progress bar, supports manual
+  close, queues rapid events, uses `role="alert"` and respects
+  `prefers-reduced-motion`.
 
 ### 5. Professional Reports page
 

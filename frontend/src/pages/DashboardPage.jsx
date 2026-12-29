@@ -230,6 +230,11 @@ export function DashboardPage() {
 
       <ErrorBanner message={error} onRetry={() => loadDashboard({ silent: true })} />
 
+      <AccessConfirmationPopup
+        alert={alertQueue[0] || null}
+        onDismiss={dismissAlert}
+      />
+
       <div className="stats-grid">
         <StatCard
           label="Total today"
@@ -264,11 +269,6 @@ export function DashboardPage() {
           loading={loading && !stats}
         />
       </div>
-
-      <AccessConfirmationPopup
-        alert={alertQueue[0] || null}
-        onDismiss={dismissAlert}
-      />
 
       <SlotOccupancyCard slots={data.slots} loading={loading && !stats} />
 
