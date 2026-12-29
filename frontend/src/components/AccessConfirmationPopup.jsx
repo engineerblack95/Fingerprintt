@@ -82,18 +82,12 @@ export function alertFromEvent(event) {
   };
 }
 
-export function AccessConfirmationPopup({ alert, onDismiss, duration = 10000 }) {
+export function AccessConfirmationPopup({ alert, onDismiss }) {
   const [imageFailed, setImageFailed] = useState(false);
 
   useEffect(() => {
     setImageFailed(false);
   }, [alert?.id]);
-
-  useEffect(() => {
-    if (!alert) return undefined;
-    const timer = window.setTimeout(() => onDismiss(alert.id), duration);
-    return () => window.clearTimeout(timer);
-  }, [alert, duration, onDismiss]);
 
   if (!alert) return null;
   const { meta } = alert;
@@ -231,10 +225,6 @@ export function AccessConfirmationPopup({ alert, onDismiss, duration = 10000 }) 
               </span>
             </div>
           </div>
-        </div>
-
-        <div className="confirm-progress" aria-hidden="true">
-          <span style={{ animationDuration: `${duration}ms` }} />
         </div>
       </article>
     </section>

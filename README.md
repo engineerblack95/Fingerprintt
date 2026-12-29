@@ -550,10 +550,11 @@ python manage.py migrate
   profile panel shows the person's photo (or initials/unknown placeholder),
   role badge, name, username, phone, email, sensor slot, device location and
   detection time.
-- The card pops in with spring/halo animations, replays for each new event,
-  stays visible for ~10 seconds with a draining progress bar, supports manual
-  close, queues rapid events, uses `role="alert"` and respects
-  `prefers-reduced-motion`.
+- The card pops in with spring/halo animations and is **always visible at the
+  top of the dashboard**: on page load it shows the latest recorded event, and
+  every new live WebSocket event immediately replaces it with the newest
+  detection. It stays on screen until a newer event arrives or the user closes
+  it, uses `role="alert"` and respects `prefers-reduced-motion`.
 
 ### 5. Professional Reports page
 

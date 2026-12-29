@@ -84,7 +84,7 @@ export function DashboardPage() {
   const [error, setError] = useState('');
   const [liveCount, setLiveCount] = useState(0);
   const [lastUpdated, setLastUpdated] = useState(null);
-  const [alertQueue, setAlertQueue] = useState([]);
+  const [activeAlert, setActiveAlert] = useState(null);
   const statsTimerRef = useRef(null);
   const liveEventIdRef = useRef(0);
   const statsRequestRef = useRef(0);
@@ -118,8 +118,12 @@ export function DashboardPage() {
         logsApi.list({ page_size: 12 }),
       ]);
       if (requestId !== loadRequestRef.current) return;
+      const mappedEvents = logsResponse.data.results.map(logToEvent);
       setStats(statsResponse.data);
-      setEvents(logsResponse.data.results.map(logToEvent));
+      setEvents(mappedEvents);
+      // Always show the latest recorded event in the top confirmation card,
+      // even right after a page refresh or before the next live WebSocket event.
+      setActiveAlert((current) => current || (mappedEvents[0] ? alertFromEvent(mappedEvents[0]) : null));
       setLastUpdated(new Date());
       setError('');
     } catch (loadError) {
@@ -146,7 +150,8 @@ export function DashboardPage() {
     };
     setEvents((current) => [event, ...current].slice(0, 30));
     setLiveCount((current) => current + 1);
-    setAlertQueue((current) => [...current, alertFromEvent(event)].slice(-8));
+    // Immediately replace the confirmation card with the newest detection.
+    setActiveAlert(alertFromEvent(event));
 
     window.clearTimeout(statsTimerRef.current);
     statsTimerRef.current = window.setTimeout(() => {
@@ -161,7 +166,7 @@ export function DashboardPage() {
   });
 
   const dismissAlert = useCallback((alertId) => {
-    setAlertQueue((current) => current.filter((item) => item.id !== alertId));
+    setActiveAlert((current) => (current && current.id === alertId ? null : current));
   }, []);
 
   const data = stats || EMPTY_STATS;
@@ -231,7 +236,7 @@ export function DashboardPage() {
       <ErrorBanner message={error} onRetry={() => loadDashboard({ silent: true })} />
 
       <AccessConfirmationPopup
-        alert={alertQueue[0] || null}
+        alert={activeAlert}
         onDismiss={dismissAlert}
       />
 

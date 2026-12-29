@@ -4602,25 +4602,6 @@ p {
   color: var(--tone-dark);
 }
 
-.confirm-progress {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 6px;
-  background: var(--tone-soft);
-}
-
-.confirm-progress span {
-  display: block;
-  height: 100%;
-  background: linear-gradient(90deg, var(--tone), var(--tone-dark));
-  box-shadow: 0 0 16px var(--tone-glow);
-  animation-name: confirmDrain;
-  animation-timing-function: linear;
-  animation-fill-mode: forwards;
-}
-
 @keyframes confirmStageIn {
   from { opacity: 0; transform: translateY(-14px); }
   to { opacity: 1; transform: translateY(0); }
@@ -4656,11 +4637,6 @@ p {
   80% { transform: translateX(3px); }
 }
 
-@keyframes confirmDrain {
-  from { width: 100%; }
-  to { width: 0%; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .confirm-stage,
   .confirm-card,
@@ -4668,9 +4644,6 @@ p {
   .confirm-halo,
   .confirm-profile {
     animation: none;
-  }
-  .confirm-progress span {
-    animation-duration: 1ms;
   }
 }
 

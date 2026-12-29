@@ -1339,9 +1339,10 @@ src/
   animated filled circle (green/blue check or red X), eyebrow, bold headline,
   explanatory subtitle, and a tinted profile panel beneath it containing the
   person's photo/initials/placeholder, role badge, name, username, phone,
-  email, sensor slot, device and time. It pops in with spring/halo animations,
-  ~10 s countdown, manual close, rapid-event queue, `role="alert"` and
-  reduced-motion fallback.
+  email, sensor slot, device and time. It pops in with spring/halo animations
+  and stays visible showing the newest detection (seeded from the latest log on
+  page load and replaced immediately by each live WebSocket event), with manual
+  close, `role="alert"` and reduced-motion fallback.
 - The Reports page loads `/api/logs/report-summary/` plus a 10-row preview,
   exposes date/status/device/search filters, summary cards, field definitions,
   and admin-only CSV/PDF export buttons matching the active filters.
@@ -1611,7 +1612,7 @@ python manage.py send_test_email
 | Device shows `Slot taken / Enrollment blocked` | Sensor or server rejected the target slot (409 or occupied on sensor) | Use a free slot; the firmware deleted the unsaved template |
 | `no such table: members_fingerprintslot` / `audit_auditlog` / `target_slot` | Pending migrations on the server | Run `python manage.py migrate` and redeploy |
 | Audit page empty or `403` | Account is not staff/superuser, or events happened before deploying the audit migration | Sign in as an administrator; audit rows exist only for actions after deployment |
-| Live confirmation card does not appear | Browser WebSocket disconnected or event was replayed on page load | Check the Live pill; real-time WebSocket events trigger the card above the slot card, not buffered page reloads |
+| Live confirmation card does not appear | No events exist yet, or the user dismissed it and no newer event has arrived | The card is seeded from the newest log row on load and replaced immediately by live WebSocket events; click Refresh to restore the latest event |
 | Audit date filter returns nothing | Was previously excluding the selected \"To date\" day | Fixed: date-only bounds now include the whole day; update/redeploy the backend and use `Reset filters` |
 | Reports PDF truncated | More than 3,000 matching rows | Narrow the filters or use CSV for the full history |
 
@@ -1749,10 +1750,11 @@ python manage.py send_test_email
   role badge, full name, username, phone, email, sensor slot, device and
   timestamp) inside a single white rounded card with a tone-colored top accent
   and tinted profile panel. It replays its spring/pop/halo animation for each
-  event, stays visible for ~10 seconds with a draining progress bar, keeps a
-  queue for rapid scans, offers manual close, uses `role="alert"`/
-  `aria-live="assertive"` and respects `prefers-reduced-motion`. Initial
-  page-load history does not trigger cards; only live WebSocket events do.
+  event and remains visible as the latest-event banner at the top of the
+  dashboard: `loadDashboard` seeds it from the newest log row, live WebSocket
+  events replace it immediately, and the user can dismiss it manually (the next
+  event or manual refresh shows it again). Uses `role="alert"`/
+  `aria-live="assertive"` and respects `prefers-reduced-motion`.
 
 ### 15.5 Professional Reports page
 
