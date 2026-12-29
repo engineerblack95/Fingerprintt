@@ -78,6 +78,20 @@ class AuditLogApiTests(APITestCase):
         by_date = self.client.get(f"/api/audit-logs/?date_from={tomorrow}")
         self.assertEqual(by_date.data["count"], 0)
 
+        today = timezone.localdate().isoformat()
+        same_day = self.client.get(
+            f"/api/audit-logs/?date_from={today}&date_to={today}"
+        )
+        self.assertEqual(same_day.data["count"], 1)
+
+        by_outcome_search = self.client.get("/api/audit-logs/?search=success")
+        self.assertEqual(by_outcome_search.data["count"], 1)
+
+        combined = self.client.get(
+            "/api/audit-logs/?action=CREATE&outcome=SUCCESS&actor_type=USER"
+        )
+        self.assertEqual(combined.data["count"], 1)
+
     def test_audit_rows_are_immutable_in_django_admin(self):
         model_admin = AuditLogAdmin(AuditLog, AdminSite())
         request = RequestFactory().get("/admin/audit/auditlog/")

@@ -265,6 +265,11 @@ export function DashboardPage() {
         />
       </div>
 
+      <AccessConfirmationPopup
+        alert={alertQueue[0] || null}
+        onDismiss={dismissAlert}
+      />
+
       <SlotOccupancyCard slots={data.slots} loading={loading && !stats} />
 
       <div className="dashboard-grid">
@@ -381,11 +386,6 @@ export function DashboardPage() {
         <span>Last updated {lastUpdated ? formatDateTime(lastUpdated) : '—'}</span>
         <span>Edge matching · encrypted templates · no fingerprint images stored</span>
       </footer>
-
-      <AccessConfirmationPopup
-        alert={alertQueue[0] || null}
-        onDismiss={dismissAlert}
-      />
     </div>
   );
 }

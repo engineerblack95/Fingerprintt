@@ -14,18 +14,19 @@ from .serializers import AuditLogSerializer
 
 
 def _parse_date_bound(value, field, end_of_day=False):
+    # Check date-only values first: newer Django versions also accept
+    # "YYYY-MM-DD" in parse_datetime(), which would otherwise skip the
+    # end-of-day expansion and exclude the whole "To date" day from results.
+    d = parse_date(value)
+    if d is not None:
+        moment = time.max if end_of_day else time.min
+        return timezone.make_aware(
+            datetime.combine(d, moment), timezone.get_current_timezone()
+        )
     dt = parse_datetime(value)
     if dt is not None:
         if timezone.is_naive(dt):
             dt = timezone.make_aware(dt, timezone.get_current_timezone())
-        return dt
-    d = parse_date(value)
-    if d is not None:
-        if end_of_day:
-            d = d
-            dt = timezone.make_aware(datetime.combine(d, time.max), timezone.get_current_timezone())
-        else:
-            dt = timezone.make_aware(datetime.combine(d, time.min), timezone.get_current_timezone())
         return dt
     raise ValidationError({field: "Use an ISO date (YYYY-MM-DD) or ISO datetime."})
 
@@ -75,11 +76,18 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
         if search:
             queryset = queryset.filter(
                 Q(actor_label__icontains=search)
+                | Q(actor_user__username__icontains=search)
+                | Q(actor_user__first_name__icontains=search)
+                | Q(actor_user__last_name__icontains=search)
+                | Q(action__icontains=search)
+                | Q(outcome__icontains=search)
+                | Q(target_type__icontains=search)
                 | Q(target_label__icontains=search)
                 | Q(target_id__icontains=search)
                 | Q(reason__icontains=search)
                 | Q(source_device_id__icontains=search)
                 | Q(source_ip__icontains=search)
+                | Q(source_channel__icontains=search)
             )
 
         return queryset

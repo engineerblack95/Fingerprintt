@@ -1141,8 +1141,8 @@ JSON `old_value` / `new_value` / `metadata`.
 | `target_type` | `MEMBER`, `FINGERPRINT_SLOT`, `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM` |
 | `source_channel` | `WEB_DASHBOARD`, `DEVICE_API`, `DJANGO_ADMIN`, `SYSTEM`, `API` |
 | `actor` | matches actor label, username or source device id |
-| `date_from` / `date_to` | ISO date or datetime bounds |
-| `search` | actor, target, reason, device id or source IP |
+| `date_from` / `date_to` | ISO date or datetime bounds; date-only `date_to` includes the entire day in the server timezone |
+| `search` | actor/username, action, outcome, target type/label/id, reason, device id, source IP or source channel |
 | `page`, `page_size` | pagination |
 
 Example row:
@@ -1333,12 +1333,14 @@ src/
   slow response from an older filter cannot overwrite newer results.
 - Dashboard stats are refetched when a WebSocket event arrives (throttled) and
   the live feed is updated locally.
-- The Dashboard also shows `SlotOccupancyCard` from `stats.slots` and queues
-  live events into `AccessConfirmationPopup`: green `ACCESS GRANTED — MEMBER
-  ENTERED`, blue `VISITOR ACCESS — VISITOR ENTERED`, red `SECURITY ALERT —
-  INTRUDER DETECTED`, amber `ENROLLMENT COMPLETE — FINGERPRINT ENROLLED`. The
-  overlay has bold high-contrast typography, auto-dismiss (~6 s), manual close,
-  rapid-event queue, `role="alert"` and reduced-motion support.
+- The Dashboard places `AccessConfirmationPopup` immediately above
+  `SlotOccupancyCard`: live events render an in-flow app-window card with three
+  title-bar dots and a large animated circular medallion. Deep green
+  `ACCESS GRANTED`, deep blue `VISITOR ENTERED`, deep red `INTRUDER DETECTED`
+  and amber `FINGERPRINT ENROLLED`, each with oversized bold white uppercase
+  headline, name/slot/location/time, pulsing rings, spring pop-in, ~9 s
+  countdown bar, manual close, rapid-event queue, `role="alert"` and
+  reduced-motion fallback.
 - The Reports page loads `/api/logs/report-summary/` plus a 10-row preview,
   exposes date/status/device/search filters, summary cards, field definitions,
   and admin-only CSV/PDF export buttons matching the active filters.
@@ -1608,7 +1610,8 @@ python manage.py send_test_email
 | Device shows `Slot taken / Enrollment blocked` | Sensor or server rejected the target slot (409 or occupied on sensor) | Use a free slot; the firmware deleted the unsaved template |
 | `no such table: members_fingerprintslot` / `audit_auditlog` / `target_slot` | Pending migrations on the server | Run `python manage.py migrate` and redeploy |
 | Audit page empty or `403` | Account is not staff/superuser, or events happened before deploying the audit migration | Sign in as an administrator; audit rows exist only for actions after deployment |
-| Live popup does not appear | Browser WebSocket disconnected or event was replayed on page load | Check the Live pill; real-time WebSocket events trigger popups, not buffered page reloads |
+| Live confirmation card does not appear | Browser WebSocket disconnected or event was replayed on page load | Check the Live pill; real-time WebSocket events trigger the card above the slot card, not buffered page reloads |
+| Audit date filter returns nothing | Was previously excluding the selected \"To date\" day | Fixed: date-only bounds now include the whole day; update/redeploy the backend and use `Reset filters` |
 | Reports PDF truncated | More than 3,000 matching rows | Narrow the filters or use CSV for the full history |
 
 ---
@@ -1727,19 +1730,24 @@ python manage.py send_test_email
   Reserved metrics and recent slot chips. It refreshes after live WebSocket
   events (throttled stats refresh).
 
-### 15.4 Big live confirmation popups
+### 15.4 Big live confirmation cards
 
 - `AccessConfirmationPopup.jsx` listens to live dashboard WebSocket events and
-  queues centered high-contrast overlays:
-  - `ACCESS GRANTED` / `MEMBER ENTERED` (green),
-  - `VISITOR ACCESS` / `VISITOR ENTERED` (blue),
-  - `SECURITY ALERT` / `INTRUDER DETECTED` (red, pulse + shake),
-  - `ENROLLMENT COMPLETE` / `FINGERPRINT ENROLLED` (amber, shows slot).
-- Overlays use maximum-weight bold typography, name/location/time metadata,
-  ~6-second auto-dismiss countdown, manual close button, event queue for rapid
-  scans, `role="alert"`/`aria-live="assertive"` and respect
-  `prefers-reduced-motion`. Initial page-load history does not trigger popups;
-  only live WebSocket events do.
+  renders a large app-window-style confirmation card directly above the
+  “Fingerprint slots taken” card on `DashboardPage` (in-flow, not a fixed
+  overlay):
+  - **Deep green** `ACCESS GRANTED` for members, with a big check medallion.
+  - **Deep blue** `VISITOR ENTERED`, with a visitor medallion.
+  - **Deep red** `INTRUDER DETECTED`, with a shield-alert medallion and shake.
+  - **Deep amber** `FINGERPRINT ENROLLED`, with a fingerprint medallion.
+- The card mimics the reference app-window design: rounded 32 px frame, top
+  bar with green/yellow/red dots and label, large animated circular medallion
+  (170–224 px) with layered glow/rings, oversized bold white uppercase
+  headline, person name, slot/location/time pills and a draining countdown bar
+  (~9 seconds). It replays its spring/pop animation for every new event, keeps
+  a queue for rapid scans, offers manual close, uses `role="alert"`/
+  `aria-live="assertive"` and respects `prefers-reduced-motion`. Initial
+  page-load history does not trigger cards; only live WebSocket events do.
 
 ### 15.5 Professional Reports page
 

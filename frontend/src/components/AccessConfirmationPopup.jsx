@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import {
-  CheckCircle2,
+  Check,
   Fingerprint,
   ShieldAlert,
   UserCheck,
@@ -11,26 +11,30 @@ import { formatTime } from '../utils/format';
 
 const POPUP_META = {
   MEMBER: {
-    eyebrow: 'ACCESS GRANTED',
-    title: 'MEMBER ENTERED',
+    eyebrow: 'Success · Member entered',
+    title: 'Access granted',
+    windowLabel: 'Smart Entry · Access confirmation',
     tone: 'granted',
-    icon: CheckCircle2,
+    icon: Check,
   },
   VISITOR: {
-    eyebrow: 'VISITOR ACCESS',
-    title: 'VISITOR ENTERED',
+    eyebrow: 'Visitor access confirmed',
+    title: 'Visitor entered',
+    windowLabel: 'Smart Entry · Visitor confirmation',
     tone: 'visitor',
     icon: UserCheck,
   },
   UNKNOWN: {
-    eyebrow: 'SECURITY ALERT',
-    title: 'INTRUDER DETECTED',
+    eyebrow: 'Security alert · Access denied',
+    title: 'Intruder detected',
+    windowLabel: 'Smart Entry · Security alert',
     tone: 'danger',
     icon: ShieldAlert,
   },
   ENROLLED: {
-    eyebrow: 'ENROLLMENT COMPLETE',
-    title: 'FINGERPRINT ENROLLED',
+    eyebrow: 'Enrollment complete',
+    title: 'Fingerprint enrolled',
+    windowLabel: 'Smart Entry · Enrollment confirmation',
     tone: 'enrolled',
     icon: Fingerprint,
   },
@@ -54,7 +58,7 @@ export function alertFromEvent(event) {
   };
 }
 
-export function AccessConfirmationPopup({ alert, onDismiss, duration = 6000 }) {
+export function AccessConfirmationPopup({ alert, onDismiss, duration = 9000 }) {
   useEffect(() => {
     if (!alert) return undefined;
     const timer = window.setTimeout(() => onDismiss(alert.id), duration);
@@ -66,36 +70,56 @@ export function AccessConfirmationPopup({ alert, onDismiss, duration = 6000 }) {
   const Icon = meta.icon;
 
   return (
-    <div className="confirm-overlay" role="alert" aria-live="assertive">
-      <div className={`confirm-popup confirm-${meta.tone}`}>
-        <button
-          type="button"
-          className="confirm-close"
-          onClick={() => onDismiss(alert.id)}
-          aria-label="Dismiss confirmation"
-        >
-          <X size={20} />
-        </button>
-        <div className="confirm-icon-wrap">
-          <span className="confirm-pulse" aria-hidden="true" />
-          <Icon size={54} strokeWidth={2.6} />
+    <section key={alert.id} className={`confirm-stage confirm-stage-${meta.tone}`}>
+      <div
+        className={`confirm-card confirm-${meta.tone}`}
+        role="alert"
+        aria-live="assertive"
+      >
+        <div className="confirm-window-bar">
+          <span className="confirm-window-dots" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+          <span className="confirm-window-label">{meta.windowLabel}</span>
+          <button
+            type="button"
+            className="confirm-close"
+            onClick={() => onDismiss(alert.id)}
+            aria-label="Dismiss confirmation"
+          >
+            <X size={20} />
+          </button>
         </div>
-        <div className="confirm-eyebrow">{meta.eyebrow}</div>
-        <div className="confirm-title">{meta.title}</div>
-        <div className="confirm-name">{alert.name}</div>
-        <div className="confirm-meta">
-          {alert.status === 'ENROLLED' && alert.slot ? (
-            <span className="confirm-slot">Sensor slot {alert.slot}</span>
-          ) : null}
-          <span>{alert.location}</span>
-          <span>{formatTime(alert.timestamp)}</span>
+
+        <div className="confirm-card-body">
+          <div className="confirm-medallion" aria-hidden="true">
+            <span className="confirm-ring confirm-ring-one" />
+            <span className="confirm-ring confirm-ring-two" />
+            <span className="confirm-medallion-inner">
+              <Icon size={102} strokeWidth={3} />
+            </span>
+          </div>
+
+          <div className="confirm-copy">
+            <div className="confirm-eyebrow">{meta.eyebrow}</div>
+            <h2 className="confirm-title">{meta.title}</h2>
+            <div className="confirm-name">{alert.name}</div>
+            <div className="confirm-meta">
+              {alert.slot && alert.status !== 'UNKNOWN' ? (
+                <span className="confirm-slot">Sensor slot {alert.slot}</span>
+              ) : null}
+              <span>{alert.location}</span>
+              <span>{formatTime(alert.timestamp)}</span>
+            </div>
+          </div>
         </div>
+
         <div className="confirm-progress" aria-hidden="true">
           <span style={{ animationDuration: `${duration}ms` }} />
         </div>
       </div>
-    </div>
+    </section>
   );
 }
-
-

@@ -520,7 +520,10 @@ python manage.py migrate
   old → new JSON snapshots, reason and metadata.
 - Read-only API: `GET /api/audit-logs/` with filters `action`, `outcome`,
   `actor_type`, `target_type`, `source_channel`, `actor`, `date_from`,
-  `date_to`, `search`, and pagination. Administrator/staff only.
+  `date_to`, `search`, and pagination. Administrator/staff only. Date filters
+  include the whole selected day (local server timezone), and search matches
+  actor/username, action, outcome, target, reason, device id, IP and source
+  channel.
 - New dashboard **Audit trail** page (Administration section) with filters,
   expandable rows and old → new value panels. Audit rows are immutable; Django
   admin also blocks add/change/delete.
@@ -534,16 +537,20 @@ python manage.py migrate
   count, percentage progress bar, Taken / Available / Reserved metrics and
   recent slot activity. It refreshes automatically after live events.
 
-### 4. Big live confirmation popups
+### 4. Big live confirmation cards
 
-- Live WebSocket events trigger a centered, high-contrast animated overlay:
-  `ACCESS GRANTED — MEMBER ENTERED` (green),
-  `VISITOR ACCESS — VISITOR ENTERED` (blue),
-  `SECURITY ALERT — INTRUDER DETECTED` (red, pulsing/shaking),
-  `ENROLLMENT COMPLETE — FINGERPRINT ENROLLED` (amber).
-- Bold typography, name/location/time/slot details, auto-dismiss countdown
-  (~6 seconds), manual close button, queue for rapid events, reduced-motion
-  support and `role="alert"`.
+- Live WebSocket events appear immediately as a large app-window-style card
+  **above the “Fingerprint slots taken” card** on the dashboard (in page flow,
+  not a blocking overlay): deep green **ACCESS GRANTED**, deep blue
+  **VISITOR ENTERED**, deep red **INTRUDER DETECTED** and amber
+  **FINGERPRINT ENROLLED**.
+- Each card has a window title bar with three dots, a large animated circular
+  medallion containing the matching success/visitor/alert/enrollment icon,
+  oversized bold white uppercase headline, person name, sensor slot, device
+  location and time. Rings pulse around the medallion, the card pops in with a
+  spring animation, and a countdown bar drains over ~9 seconds.
+- Manual close button, queue for rapid events, `role="alert"`, reduced-motion
+  support and automatic replay of the animation for every new event.
 
 ### 5. Professional Reports page
 
