@@ -279,7 +279,11 @@ export function SlotOccupancyCard({
               <span className="slot-recent-hint">
                 Administrators can erase any taken slot from sensor memory and the database.
               </span>
-            ) : null}
+            ) : (
+              <span className="slot-recent-hint">
+                Read-only view — sign in as an administrator to delete slots.
+              </span>
+            )}
           </div>
           {takenSlots.length ? (
             <ul className="slot-list">
