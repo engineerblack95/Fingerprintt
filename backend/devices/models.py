@@ -49,14 +49,17 @@ class DeviceCommand(models.Model):
     The ESP32 polls for pending commands when idle. ``ENROLL`` triggers the
     same two-step sensor enrollment as the physical button, so an administrator
     can enroll a fingerprint from the dashboard even when that button fails.
+    ``DELETE_SLOT`` asks the terminal to remove one AS608 template from sensor
+    memory so the dashboard can free assigned or unassigned slots remotely.
     """
 
     class Command(models.TextChoices):
         ENROLL = "ENROLL", "Enroll fingerprint"
+        DELETE_SLOT = "DELETE_SLOT", "Delete fingerprint slot"
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "Waiting for device"
-        DELIVERED = "DELIVERED", "Enrollment started"
+        DELIVERED = "DELIVERED", "In progress"
         COMPLETED = "COMPLETED", "Completed"
         FAILED = "FAILED", "Failed"
         EXPIRED = "EXPIRED", "Expired"

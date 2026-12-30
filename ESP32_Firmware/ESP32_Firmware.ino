@@ -57,12 +57,14 @@ Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
 WiFiUDP udp;
 
 enum CommandSource { SOURCE_NONE = 0, SOURCE_LOCAL = 1, SOURCE_CLOUD = 2 };
+enum DeviceCommandType { CMD_NONE = 0, CMD_ENROLL = 1, CMD_DELETE_SLOT = 2 };
 
 bool wifiReady = false;
 unsigned long lastWifiAttempt = 0;
 const unsigned long WIFI_RETRY_INTERVAL = 30000;
 int lastDuplicateSlot = 0;
 int pendingCommandTargetSlot = 0;
+int pendingCommandType = CMD_NONE;
 int lastEventHttpCode = 0;
 
 String accessStatus = "";
@@ -191,6 +193,7 @@ void loop() {
 
   if (buttonPressed()) {
     pendingCommandTargetSlot = 0;
+    pendingCommandType = CMD_NONE;
     startEnrollmentProcess(0, SOURCE_NONE, 0);
     return;
   }
@@ -212,11 +215,17 @@ void loop() {
 
       if (commandId > 0) {
         const int targetSlot = pendingCommandTargetSlot;
+        const int commandType = pendingCommandType;
         pendingCommandTargetSlot = 0;
-        showMessage("Remote enroll",
-                    targetSlot > 0 ? "Slot " + String(targetSlot) : "Place finger");
-        delay(1200);
-        startEnrollmentProcess(commandId, source, targetSlot);
+        pendingCommandType = CMD_NONE;
+        if (commandType == CMD_DELETE_SLOT) {
+          performRemoteSlotDelete(commandId, source, targetSlot);
+        } else {
+          showMessage("Remote enroll",
+                      targetSlot > 0 ? "Slot " + String(targetSlot) : "Place finger");
+          delay(1200);
+          startEnrollmentProcess(commandId, source, targetSlot);
+        }
         lastCommandPoll = millis();
         return;
       }
@@ -293,7 +302,71 @@ void processScan() {
 }
 
 // ==========================================
-// 8. ENROLLMENT FLOW
+// 8. REMOTE SLOT DELETE FLOW
+// ==========================================
+void performRemoteSlotDelete(int commandId, int commandSource, int targetSlot) {
+  ledsOff();
+  digitalWrite(BLUE_LED, HIGH);
+  showMessage("Remote delete",
+              targetSlot >= 1 && targetSlot <= 127
+                ? "Slot " + String(targetSlot)
+                : "Invalid slot");
+  delay(900);
+
+  if (targetSlot < 1 || targetSlot > 127) {
+    sendCommandResult(commandSource, commandId, false, 0,
+                      "Deletion command had no valid target slot.");
+    digitalWrite(BLUE_LED, LOW);
+    digitalWrite(RED_LED, HIGH);
+    beep(400, 800);
+    delay(1800);
+    ledsOff();
+    showIdleScreen();
+    return;
+  }
+
+  const uint8_t result = finger.deleteModel((uint8_t)targetSlot);
+  if (result == FINGERPRINT_OK) {
+    sendCommandResult(
+      commandSource, commandId, true, targetSlot,
+      "Fingerprint removed from sensor slot " + String(targetSlot) + "."
+    );
+    digitalWrite(BLUE_LED, LOW);
+    digitalWrite(GREEN_LED, HIGH);
+    beep(1600, 300);
+    showMessage("Slot erased", "Slot " + String(targetSlot));
+  } else {
+    // A stale dashboard row may point at a sensor slot that was already
+    // cleared manually. Confirm it is empty before reporting failure.
+    const uint8_t check = finger.loadModel((uint8_t)targetSlot);
+    if (check == FINGERPRINT_NOTFOUND || check == 0x0C) {
+      sendCommandResult(
+        commandSource, commandId, true, targetSlot,
+        "Sensor slot " + String(targetSlot) + " was already empty."
+      );
+      digitalWrite(BLUE_LED, LOW);
+      digitalWrite(GREEN_LED, HIGH);
+      beep(1200, 200);
+      showMessage("Slot already free", "Slot " + String(targetSlot));
+    } else {
+      sendCommandResult(
+        commandSource, commandId, false, 0,
+        "Could not erase sensor slot " + String(targetSlot) + "."
+      );
+      digitalWrite(BLUE_LED, LOW);
+      digitalWrite(RED_LED, HIGH);
+      beep(450, 800);
+      showMessage("Delete failed", "Slot " + String(targetSlot));
+    }
+  }
+
+  delay(2200);
+  ledsOff();
+  showIdleScreen();
+}
+
+// ==========================================
+// 9. ENROLLMENT FLOW
 // ==========================================
 void startEnrollmentProcess(int commandId, int commandSource, int targetSlot) {
   ledsOff();
@@ -352,11 +425,27 @@ void startEnrollmentProcess(int commandId, int commandSource, int targetSlot) {
     const bool synced = sendEventToDjango("ENROLLED", nextId, nextId);
 
     if (synced) {
+      bool commandSynced = true;
       if (commandId > 0) {
-        sendCommandResult(
+        commandSynced = sendCommandResult(
           commandSource, commandId, true, nextId,
           "Fingerprint stored in sensor slot " + String(nextId) + "."
         );
+      }
+      if (!commandSynced) {
+        // The server never confirmed the remote enrollment (expired, network
+        // failure, or rejected result). Remove the sensor template so a failed
+        // enrollment never permanently occupies a slot.
+        finger.deleteModel((uint8_t)nextId);
+        digitalWrite(BLUE_LED, LOW);
+        digitalWrite(RED_LED, HIGH);
+        beep(500, 500);
+        showMessage("Sync failed", "Enrollment undone");
+        delay(2500);
+        ledsOff();
+        waitForFingerRemoved(3000);
+        showIdleScreen();
+        return;
       }
       digitalWrite(BLUE_LED, LOW);
       digitalWrite(GREEN_LED, HIGH);
@@ -669,6 +758,7 @@ int pollCommandsFromServer(const char* url, bool secure) {
     const String name = command["command"] | "";
     const int commandId = command["id"] | 0;
     if (commandId > 0 && name == "ENROLL") {
+      pendingCommandType = CMD_ENROLL;
       pendingCommandTargetSlot = command["target_slot"] | 0;
       Serial.println(
         (secure ? "CLOUD" : "LOCAL") + String(" enrollment command id=") +
@@ -676,6 +766,15 @@ int pollCommandsFromServer(const char* url, bool secure) {
         (pendingCommandTargetSlot > 0
            ? " target_slot=" + String(pendingCommandTargetSlot)
            : "")
+      );
+      return commandId;
+    }
+    if (commandId > 0 && name == "DELETE_SLOT") {
+      pendingCommandType = CMD_DELETE_SLOT;
+      pendingCommandTargetSlot = command["target_slot"] | 0;
+      Serial.println(
+        (secure ? "CLOUD" : "LOCAL") + String(" delete-slot command id=") +
+        String(commandId) + " target_slot=" + String(pendingCommandTargetSlot)
       );
       return commandId;
     }
@@ -702,7 +801,7 @@ bool sendCommandResult(int source, int commandId, bool success,
   doc["command_id"] = commandId;
   doc["success"] = success;
   if (success) {
-    doc["hardware_slot"] = hardwareSlot;
+    doc["hardware_slot"]  = hardwareSlot;
   }
   doc["detail"] = detail;
 

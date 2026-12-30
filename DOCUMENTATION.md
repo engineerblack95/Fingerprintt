@@ -95,6 +95,16 @@ Admin triggers remote enrollment (large button on Devices page, or physical GPIO
             └─ event posted to BOTH local server and Render when reachable
        └─ POST /api/device/commands/result/ on the issuing server (COMPLETED/FAILED)
        └─ dashboard polls device status and shows progress/result
+
+Admin deletes a taken slot from the dashboard slot card (assigned, orphaned or legacy)
+  └─ POST /api/fingerprint-slots/{slot}/delete/   (admin/staff JWT, optional device_id)
+       └─ queues DeviceCommand(command=DELETE_SLOT, target_slot={slot})
+  └─ device idle loop polls POST /api/device/commands/ and claims the command
+       └─ firmware erases the AS608 model with finger.deleteModel(slot)
+       └─ reports SUCCESS / failure via POST /api/device/commands/result/
+       └─ only on confirmed SUCCESS: backend clears FingerprintSlot,
+          Member.hardware_slot, encrypted FingerprintTemplate copies and audits
+          SLOT_DELETE. Failure/expiry leaves the slot and member intact.
 ```
 
 **Why edge matching?**
@@ -532,11 +542,11 @@ Indexes: `is_online`, `last_seen_at`. Ordering: location, then device id.
 | --- | --- | --- |
 | `id` | BigAutoField | PK |
 | `device` | FK → Device | `CASCADE`, related name `commands` |
-| `command` | CharField(20) | `ENROLL` |
-| `status` | CharField(10) | `PENDING` \| `DELIVERED` \| `COMPLETED` \| `FAILED` \| `EXPIRED` |
+| `command` | CharField(20) | `ENROLL` \| `DELETE_SLOT` |
+| `status` | CharField(10) | `PENDING` \| `DELIVERED` (shown as “In progress”) \| `COMPLETED` \| `FAILED` \| `EXPIRED` |
 | `requested_by` | FK → User | nullable admin who queued it |
 | `member` | FK → Member | nullable person selected for slot assignment |
-| `target_slot` | PositiveSmallIntegerField | nullable, explicit slot reserved before enrollment |
+| `target_slot` | PositiveSmallIntegerField | nullable, explicit slot reserved before enrollment or targeted for remote deletion |
 | `hardware_slot` | PositiveSmallIntegerField | nullable, reported sensor slot |
 | `detail` | CharField(255) | device/result message |
 | `created_at` / `delivered_at` / `completed_at` / `expires_at` | DateTimeField | command lifecycle |
@@ -579,7 +589,7 @@ business flow.
 | `actor_type` | CharField(10) | `USER` \| `DEVICE` \| `SYSTEM` |
 | `actor_user` | FK → User | nullable (`SET_NULL`); never a `DevicePrincipal` |
 | `actor_label` | CharField(150) | username, device id or system label snapshot |
-| `action` | CharField(32) | `CREATE`, `UPDATE`, `DELETE`, `LOGIN`, `LOGIN_FAILED`, `REGISTER`, `PASSWORD_RESET`, `GRANT`, `DENY`, `ENROLL_QUEUE`, `ENROLL_START`, `ENROLL_SUCCESS`, `ENROLL_FAIL`, `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `COMMAND_CLAIM`, `COMMAND_RESULT`, `SETTING_CHANGE` |
+| `action` | CharField(32) | `CREATE`, `UPDATE`, `DELETE`, `LOGIN`, `LOGIN_FAILED`, `REGISTER`, `PASSWORD_RESET`, `GRANT`, `DENY`, `ENROLL_QUEUE`, `ENROLL_START`, `ENROLL_SUCCESS`, `ENROLL_FAIL`, `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `SLOT_DELETE_QUEUE`, `SLOT_DELETE`, `COMMAND_CLAIM`, `COMMAND_RESULT`, `SETTING_CHANGE` |
 | `target_type` | CharField(24) | `MEMBER`, `FINGERPRINT_SLOT`, `DEVICE`, `COMMAND`, `SETTING`, `AUTH`, `SYSTEM` |
 | `target_id` / `target_label` | CharField | target identifier/label snapshot |
 | `outcome` | CharField(12) | `SUCCESS` \| `FAILURE` \| `DENIED` \| `ERROR` |
@@ -694,6 +704,23 @@ Returns the same `user` object. Requires a bearer token.
 | `POST` | `/api/members/{id}/enroll/` | Queue/upload template |
 | `GET` | `/api/members/{id}/fingerprints/` | Template counts |
 | `GET` | `/api/fingerprint-slots/` | Full 1–127 slot map with status/owner |
+| `POST` | `/api/fingerprint-slots/{slot}/delete/` | Queue physical + database deletion of any taken slot (admin/staff only) |
+| `GET` | `/api/fingerprint-slots/delete-commands/{id}/` | Status of a queued slot-deletion command |
+
+**Remote slot deletion**
+
+`POST /api/fingerprint-slots/{slot}/delete/` is accepted for administrators and
+staff. It finds the owning device from the registry, an optional explicit
+`device_id`, the single registered device, or the latest enrollment log; if
+multiple devices remain ambiguous it returns `400` asking for `device_id`. A
+`DELETE_SLOT` command is queued and audited as `SLOT_DELETE_QUEUE`. While a
+deletion is active the endpoint returns the existing command (or a conflict if
+an enrollment/other deletion is active). The terminal erases the AS608 model;
+only after a confirmed success result does the backend call `delete_slot()` to
+remove the `FingerprintSlot` row, clear `Member.hardware_slot` and encrypted
+`FingerprintTemplate` copies, and write `SLOT_DELETE`. Failure or expiry leaves
+the slot, member assignment and templates untouched. The status endpoint also
+auto-expires stale commands. Historical `EntryLog` rows are never deleted.
 
 **Slot uniqueness**
 
@@ -1695,7 +1722,19 @@ python manage.py send_test_email
     row. The command poll returns `target_slot` to the firmware.
   - Device `ENROLLED` events and command results occupy the slot atomically;
     conflicts return `409 Conflict` with `slot_conflict: true`, fail the command
-    and release any reservation.
+    and release any reservation. During an active remote `ENROLL` command the
+    event validates the reported slot and links it to the command without
+    occupying it; only the confirmed `DeviceCommandResultView` success owns
+    occupancy. Physical-button `ENROLLED` events still occupy immediately.
+    Failed, rejected or expired remote enrollments never permanently take a
+    slot (expiry releases only `RESERVED` reservations, never `OCCUPIED` rows).
+  - Administrators can queue remote deletion of any taken slot (assigned,
+    unassigned/orphaned or legacy) via `POST /api/fingerprint-slots/{slot}/delete/`.
+    The firmware erases the sensor model (`deleteModel`/`loadModel`) and
+    reports the result; the backend clears the registry, member assignment and
+    encrypted templates only after confirmed success and audits
+    `SLOT_DELETE_QUEUE`/`SLOT_DELETE`. Failed or expired delete commands leave
+    the slot intact.
   - Firmware (`ESP32_Firmware/ESP32_Firmware.ino`) still performs duplicate
     finger detection before storing, reads `target_slot` from the command poll,
     verifies that slot is free on the sensor with `loadModel`, and on a `409`
@@ -1756,12 +1795,22 @@ python manage.py send_test_email
 ### 15.3 Dashboard slot-count card
 
 - `GET /api/dashboard/stats/` includes `slots`: total (127), occupied, reserved,
-  available, percent used, last updated and up to five recently occupied slots
-  with owner/device/time.
+  available, percent used, last updated, legacy-aware `recent` rows and the
+  complete `occupied_slots` list with owner/device/time.
 - `SlotOccupancyCard.jsx` renders the prominent dashboard card: large
   `occupied / 127` number, percentage progress bar, Taken / Available /
-  Reserved metrics and recent slot chips. It refreshes after live WebSocket
-  events (throttled stats refresh).
+  Reserved metrics and the full taken-slot list. Administrators see a Delete
+  action on every taken slot; the confirmation dialog loads devices (selector
+  shown when multiple exist), warns that the AS608 template and database
+  records will be erased, queues `DELETE_SLOT` and polls live command status.
+  It refreshes after live WebSocket events and after deletion.
+- Dashboard charts are interactive and use the shared palette (Member
+  `#16a34a`, Visitor `#2563eb`, Unknown `#dc2626`, Enrolled `#d97706`,
+  primary indigo `#4f46e5`): the 7-day traffic chart supports series toggles,
+  stacked/separate modes, totals, busiest-day and unknown-alert insights;
+  Today’s mix shows granted/denied summaries and an interactive legend; Hourly
+  activity highlights peak/current hour and lets users click a bar to inspect
+  that hour.
 
 ### 15.4 Big live confirmation cards
 
@@ -1793,10 +1842,12 @@ python manage.py send_test_email
   `GET /api/logs/?page_size=10` for a live preview. It provides:
   - Report header with generated time, server timezone, first/latest event and
     slot occupancy badge.
-  - Filters: date from/to, activity type, device, debounced search (all applied
-    identically to preview and exports).
+  - Filters: date from/to, activity type, device, debounced search plus quick
+    date presets and removable active-filter chips (all applied identically to
+    preview and exports).
   - Five summary cards (total, members granted, visitors granted, unknown /
-    denied, enrollments) and status legend.
+    denied, enrollments), a colour-coded activity-mix breakdown, live vs
+    buffered sync source breakdown, per-device activity bars and status legend.
   - Upgraded CSV/PDF export cards with descriptions, feature lists and
     administrator-only download buttons.
   - Preview table with person/description, device, role, slot, source and alert
@@ -1806,9 +1857,11 @@ python manage.py send_test_email
     source and notification status.
 - Backend exports (`backend/logs/reports.py`):
   - CSV has all 14 columns and UTF-8 BOM for Excel, complete matching history.
-  - PDF is landscape A4 with title, generated metadata, filter summary, full
-    matching-set status counts, status legend, detailed table with descriptions,
-    page-numbered footer and a truncation notice when capped at 3,000 rows.
+  - PDF is landscape A4 with a branded indigo header band, generated metadata,
+    timezone, filter summary, colour-coded summary cards, activity-mix strip,
+    status legend cards, detailed table with status colour accents and
+    descriptions, continuation page headers, page-numbered footer and a
+    truncation notice when capped at 3,000 rows.
 
 ### 15.6 Tests and deployment notes
 
@@ -1821,13 +1874,19 @@ python manage.py test audit members logs devices
 
 Covers audit immutability/permissions/filters, login audit, Django admin
 action auditing and sensitive-field snapshot exclusion, slot registry
-conflicts/reservations/release, explicit target-slot remote enrollment, device
+conflicts/reservations/release/deletion, explicit target-slot remote enrollment,
+enrollment slot-taken semantics (including failed/expired rollback and
+reservation release), remote `DELETE_SLOT` success/failure/expiry, device
 `ENROLLED` 409 handling, grant/deny audits, dashboard slot summary, report
 summary and CSV/PDF exports. Existing `accounts`, `config`, `notifications`,
 `devices` tests remain in place.
 
 After deploying the backend, run `python manage.py migrate` (or let the host
-release step run it) before using the new slot/audit fields. The audit backfill
+release step run it) before using the new slot/audit fields. New migrations
+`audit.0004_alter_auditlog_action` and
+`devices.0007_alter_devicecommand_command_and_more` add the slot-delete audit
+actions and `DELETE_SLOT` command choice. Flash the updated ESP32 firmware so
+the terminal can claim and execute `DELETE_SLOT` commands. The audit backfill
 migration (`audit.0003_backfill_django_admin_actions`) also runs then and makes
 past Django admin actions visible on the Audit trail page. The dashboard
 requires no new environment variables; live audit updates reuse the existing

@@ -478,6 +478,21 @@ terminal to poll the queue. The firmware posts every scan/enrollment result to
 the same real-time data. The physical button path remains unchanged and
 supported.
 
+Slot ownership is strict: an explicit target slot is only `RESERVED` while the
+remote command is active and becomes `OCCUPIED` only after the device reports a
+successful enrollment result. The `ENROLLED` event validates the slot but does
+not consume it; failed, rejected or expired enrollments never leave a slot
+permanently taken, and the firmware deletes the newly stored template from the
+AS608 sensor when the server rejects or does not confirm the result.
+
+Administrators can also **delete any taken slot** (assigned, unassigned or
+legacy) from the dashboard “Fingerprint slots taken” card. This queues a
+short-lived `DELETE_SLOT` command with the target slot; the terminal erases the
+AS608 model with `deleteModel(slot)` and reports the outcome. Only after the
+device confirms success does the backend clear the slot registry,
+`Member.hardware_slot`, encrypted template copies and audit a `SLOT_DELETE`
+action. Failed or expired delete commands leave the slot intact.
+
 ---
 
 ### Local PostgreSQL connection limit
@@ -489,9 +504,9 @@ dev-server/ASGI worker threads cannot exhaust PostgreSQL's connection limit.
 
 ## Slot registry, audit trail, confirmation popups and reports
 
-These features are built on new migrations (including `audit.0002`/`audit.0003`
-for live admin auditing and backfilling existing Django admin history). Run
-them after pulling:
+These features are built on new migrations (`audit.0004` / `devices.0007` add
+the slot-delete audit actions and `DELETE_SLOT` command choice, alongside the
+earlier slot/audit migrations). Run them after pulling:
 
 ```powershell
 cd backend
@@ -516,14 +531,21 @@ python manage.py migrate
 - `GET /api/fingerprint-slots/` returns the full 1–127 slot map. Admin remote
   enrollment can send `slot_number` (or `hardware_slot`) to reserve a specific
   free slot; the device receives `target_slot` in its command poll.
+- `POST /api/fingerprint-slots/<slot>/delete/` queues remote erasure of any
+  taken slot (admin/staff only) and `GET /api/fingerprint-slots/delete-commands/<id>/`
+  reports live queue/in-progress/completed/failed/expired status. Deletion is
+  applied to the sensor first; the database, member profile and encrypted
+  template copies are cleared only after confirmed device success. Historical
+  `EntryLog` rows are preserved.
 
 ### 2. Immutable audit trail (`audit.AuditLog`)
 
 - Records actor (`USER` / `DEVICE` / `SYSTEM`), action (`CREATE`, `UPDATE`,
   `DELETE`, `LOGIN`, `LOGIN_FAILED`, `REGISTER`, `PASSWORD_RESET`, `GRANT`,
   `DENY`, `ENROLL_QUEUE`, `ENROLL_START`, `ENROLL_SUCCESS`, `ENROLL_FAIL`,
-  `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `COMMAND_CLAIM`,
-  `COMMAND_RESULT`, `SETTING_CHANGE`), target (`MEMBER`, `FINGERPRINT_SLOT`,
+  `SLOT_TAKE`, `SLOT_RELEASE`, `SLOT_CONFLICT`, `SLOT_DELETE_QUEUE`,
+  `SLOT_DELETE`, `COMMAND_CLAIM`, `COMMAND_RESULT`, `SETTING_CHANGE`), target
+  (`MEMBER`, `FINGERPRINT_SLOT`,
   `DEVICE`, `COMMAND`, `ENTRY_LOG`, `USER`, `SETTING`, `AUTH`, `SYSTEM`),
   outcome (`SUCCESS`, `FAILURE`, `DENIED`, `ERROR`), timestamp (UTC), source
   IP/device/channel, old → new JSON snapshots, reason and metadata.
@@ -554,10 +576,21 @@ python manage.py migrate
 
 - `GET /api/dashboard/stats/` now returns `slots`:
   `total`, `occupied`, `available`, `reserved`, `percent_used`,
-  `last_updated`, `recent` (with owner and time).
+  `last_updated`, `recent` and the complete `occupied_slots` list (registry
+  rows combined with legacy `Member.hardware_slot` entries).
 - The dashboard shows a prominent glowing card with the large `occupied / 127`
-  count, percentage progress bar, Taken / Available / Reserved metrics and
-  recent slot activity. It refreshes automatically after live events.
+  count, percentage progress bar, Taken / Available / Reserved metrics and the
+  full list of taken slots. It refreshes automatically after live events.
+- Administrators see a **Delete** action on every taken slot (assigned,
+  unassigned/orphaned or legacy). A confirmation dialog warns that the physical
+  AS608 template and database records will be erased, queues `DELETE_SLOT`, and
+  shows live queue/poll status until the device confirms success or the command
+  fails/expires.
+- Dashboard charts are interactive and use the system palette: the 7-day
+  traffic chart has series toggles, stacked/separate modes, totals, busiest-day
+  and unknown-alert insights; Today’s mix includes granted/denied summaries and
+  an interactive legend; Hourly activity highlights the peak/current hour and
+  lets you click a bar to inspect that hour.
 
 ### 4. Big live confirmation cards
 
@@ -584,16 +617,19 @@ python manage.py migrate
   timezone, total, status breakdown, device breakdown, live/buffered counts,
   date range, slot occupancy and applied filters.
 - Reports page now includes summary cards, metadata header, filters (dates,
-  activity type, device, search), a live preview table of the latest matching
-  events, a “what every report field means” guide, status legend and upgraded
-  export cards.
+  activity type, device, search), quick date presets, removable active-filter
+  chips, a colour-coded activity-mix breakdown, device and live/buffered sync
+  insights, a live preview table of the latest matching events, a “what every
+  report field means” guide, status legend and upgraded export cards.
 - CSV export now includes: Timestamp (local + timezone), Timestamp (UTC),
   Status, Access result/description, Person, Username, Role, Phone, Email,
   Device, Device ID, Hardware slot, Source and Notification status.
-- PDF export now includes: branded title, generated time, timezone, applied
-  filter summary, summary statistics table, status legend, detailed event table
+- PDF export now includes: a branded indigo header band, generated time,
+  timezone, applied filter summary, colour-coded summary cards, activity-mix
+  strip and status legend cards, detailed event table with status colour accents
   (timestamp, status, person/username, role, contact, device, source, slot,
-  description), truncation notice at 3,000 rows and page-numbered footer.
+  description), continuation headers, truncation notice at 3,000 rows and
+  page-numbered footer.
 - Exports remain administrator-only and always match the selected filters.
 
 ## Production deployment

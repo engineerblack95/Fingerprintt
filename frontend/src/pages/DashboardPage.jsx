@@ -17,7 +17,7 @@ import { dashboardApi, getErrorMessage, logsApi } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useDashboardSocket } from '../hooks/useDashboardSocket';
 import { formatDateTime } from '../utils/format';
-import { CHART_COLORS, getAdminUrl } from '../utils/constants';
+import { getAdminUrl } from '../utils/constants';
 import { PageHeader } from '../components/PageHeader';
 import { StatCard } from '../components/StatCard';
 import { TrafficChart } from '../components/TrafficChart';
@@ -44,6 +44,7 @@ const EMPTY_STATS = {
     available: 127,
     percent_used: 0,
     recent: [],
+    occupied_slots: [],
   },
   status_distribution: [],
   trend: [],
@@ -275,7 +276,12 @@ export function DashboardPage() {
         />
       </div>
 
-      <SlotOccupancyCard slots={data.slots} loading={loading && !stats} />
+      <SlotOccupancyCard
+        slots={data.slots}
+        loading={loading && !stats}
+        isAdmin={isAdmin}
+        onChanged={refreshStats}
+      />
 
       <div className="dashboard-grid">
         <section className="card chart-card">
@@ -287,13 +293,11 @@ export function DashboardPage() {
                 </span>
                 <h2 className="card-title">Entry traffic</h2>
               </div>
-              <p className="card-subtitle">Seven-day movement by identity type.</p>
+              <p className="card-subtitle">
+                Seven-day movement by identity type. Hover, toggle series or switch layout.
+              </p>
             </div>
-            <div className="chart-legend">
-              <span><i style={{ background: CHART_COLORS.members }} /> Members</span>
-              <span><i style={{ background: CHART_COLORS.visitors }} /> Visitors</span>
-              <span><i style={{ background: CHART_COLORS.unknowns }} /> Unknowns</span>
-            </div>
+            <span className="chart-header-tip">Interactive</span>
           </header>
           <div className="card-body">
             {loading && !stats ? (
@@ -339,7 +343,9 @@ export function DashboardPage() {
                   </span>
                   <h2 className="card-title">Hourly activity</h2>
                 </div>
-                <p className="card-subtitle">Entries by hour today.</p>
+                <p className="card-subtitle">
+                  Entries by hour today. Click any bar to inspect that hour.
+                </p>
               </div>
             </header>
             <div className="card-body">

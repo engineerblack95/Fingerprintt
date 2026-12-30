@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
+  CalendarDays,
   CalendarRange,
   Download,
   FileSpreadsheet,
@@ -14,6 +16,7 @@ import {
   ShieldCheck,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
 
 import { devicesApi, getErrorMessage, logsApi } from '../api/client';
@@ -42,6 +45,44 @@ const STATUS_OPTIONS = [
   { value: 'UNKNOWN', label: 'Unknown / intruder — denied' },
   { value: 'ENROLLED', label: 'Fingerprint enrollments' },
 ];
+
+const DATE_PRESETS = [
+  { key: 'today', label: 'Today' },
+  { key: '7d', label: 'Last 7 days' },
+  { key: '30d', label: 'Last 30 days' },
+  { key: 'month', label: 'This month' },
+  { key: 'all', label: 'All time' },
+];
+
+function formatDateInput(date) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function presetRange(key) {
+  const today = new Date();
+  if (key === 'today') {
+    const value = formatDateInput(today);
+    return { dateFrom: value, dateTo: value };
+  }
+  if (key === '7d' || key === '30d') {
+    const days = key === '7d' ? 6 : 29;
+    const start = new Date(today);
+    start.setDate(today.getDate() - days);
+    return {
+      dateFrom: formatDateInput(start),
+      dateTo: formatDateInput(today),
+    };
+  }
+  if (key === 'month') {
+    const start = new Date(today.getFullYear(), today.getMonth(), 1);
+    return {
+      dateFrom: formatDateInput(start),
+      dateTo: formatDateInput(today),
+    };
+  }
+  return { dateFrom: '', dateTo: '' };
+}
 
 const FIELD_GUIDE = [
   {
@@ -208,6 +249,15 @@ export function ReportsPage() {
     setSearchInput('');
   };
 
+  const applyDatePreset = (key) => {
+    setFilters((current) => ({ ...current, ...presetRange(key) }));
+  };
+
+  const clearFilter = (name) => {
+    if (name === 'search') setSearchInput('');
+    updateFilter(name, '');
+  };
+
   const hasFilters = Boolean(buildQueryParams(filters) && Object.keys(buildQueryParams(filters)).length);
 
   const handleExport = async (filetype) => {
@@ -233,6 +283,59 @@ export function ReportsPage() {
   );
   const total = summary?.total ?? 0;
   const slots = summary?.slots;
+  const statusRows = (summary?.by_status || []).map((row) => {
+    const meta = STATUS_META[row.status] || {
+      label: row.label || row.status,
+      color: '#94a3b8',
+      description: '',
+    };
+    return {
+      ...row,
+      meta,
+      percent: total ? Math.round((row.count / total) * 100) : 0,
+    };
+  });
+  const deviceRows = summary?.devices || [];
+  const maxDeviceCount = Math.max(1, ...deviceRows.map((row) => row.count || 0));
+  const source = summary?.source || { live: 0, buffered_sync: 0 };
+  const sourceTotal = Math.max(1, (source.live || 0) + (source.buffered_sync || 0));
+  const livePercent = Math.round(((source.live || 0) / sourceTotal) * 100);
+  const bufferedPercent = Math.max(0, 100 - livePercent);
+
+  const activeChips = [];
+  if (filters.dateFrom || filters.dateTo) {
+    activeChips.push({
+      key: 'dates',
+      label: `Dates: ${filters.dateFrom || 'start'} → ${filters.dateTo || 'today'}`,
+      onRemove: () => {
+        updateFilter('dateFrom', '');
+        updateFilter('dateTo', '');
+      },
+    });
+  }
+  if (filters.status) {
+    const option = STATUS_OPTIONS.find((item) => item.value === filters.status);
+    activeChips.push({
+      key: 'status',
+      label: `Activity: ${option?.label || filters.status}`,
+      onRemove: () => clearFilter('status'),
+    });
+  }
+  if (filters.device) {
+    const device = devices.find((item) => String(item.id) === String(filters.device));
+    activeChips.push({
+      key: 'device',
+      label: `Device: ${device ? `${device.location_name} (${device.device_id})` : filters.device}`,
+      onRemove: () => clearFilter('device'),
+    });
+  }
+  if (filters.search) {
+    activeChips.push({
+      key: 'search',
+      label: `Search: “${filters.search}”`,
+      onRemove: () => clearFilter('search'),
+    });
+  }
 
   return (
     <div className="page reports-page">
@@ -392,6 +495,54 @@ export function ReportsPage() {
             </div>
           </div>
         </div>
+
+        <div className="report-preset-row">
+          <span className="report-preset-label">
+            <CalendarDays size={14} /> Quick range
+          </span>
+          <div className="report-presets" role="group" aria-label="Quick date ranges">
+            {DATE_PRESETS.map((preset) => {
+              const range = presetRange(preset.key);
+              const active =
+                filters.dateFrom === range.dateFrom && filters.dateTo === range.dateTo;
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  className={`report-preset ${active ? 'is-active' : ''}`}
+                  onClick={() => applyDatePreset(preset.key)}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {activeChips.length ? (
+          <div className="report-active-filters">
+            <span className="report-active-label">Active filters</span>
+            {activeChips.map((chip) => (
+              <button
+                key={chip.key}
+                type="button"
+                className="report-filter-chip"
+                onClick={chip.onRemove}
+                title="Remove filter"
+              >
+                {chip.label}
+                <X size={12} />
+              </button>
+            ))}
+            <button
+              type="button"
+              className="report-clear-link"
+              onClick={resetFilters}
+            >
+              Clear all
+            </button>
+          </div>
+        ) : null}
       </section>
 
       <div className="report-summary-grid">
@@ -430,6 +581,123 @@ export function ReportsPage() {
           icon={Fingerprint}
           tone="amber"
         />
+      </div>
+
+      <div className="report-insights-grid">
+        <section className="card report-insight-card">
+          <header className="card-head">
+            <div>
+              <div className="card-title-row">
+                <span className="card-icon card-icon-indigo">
+                  <BarChart3 size={17} />
+                </span>
+                <h2 className="card-title">Activity mix</h2>
+              </div>
+              <p className="card-subtitle">
+                How matching events split across members, visitors, unknowns and enrollments.
+              </p>
+            </div>
+            <span className="report-insight-total">{total} total</span>
+          </header>
+          <div className="rep-status-bars">
+            {statusRows.map((row) => (
+              <div key={row.status} className="rep-status-row">
+                <div className="rep-status-row-top">
+                  <span className="rep-status-name">
+                    <i style={{ background: row.meta.color }} />
+                    <span>
+                      <strong>{row.meta.label}</strong>
+                      <small>{row.meta.description}</small>
+                    </span>
+                  </span>
+                  <span className="rep-status-value">
+                    <strong>{row.count}</strong>
+                    <em>{row.percent}%</em>
+                  </span>
+                </div>
+                <div className="rep-status-track">
+                  <span
+                    style={{
+                      width: `${row.percent}%`,
+                      background: row.meta.color,
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="card report-insight-card">
+          <header className="card-head">
+            <div>
+              <div className="card-title-row">
+                <span className="card-icon card-icon-blue">
+                  <Activity size={17} />
+                </span>
+                <h2 className="card-title">Devices & capture source</h2>
+              </div>
+              <p className="card-subtitle">
+                Where matching events came from and how they reached the server.
+              </p>
+            </div>
+          </header>
+
+          <div className="rep-source-card">
+            <div className="rep-source-head">
+              <span>Live vs buffered sync</span>
+              <strong>{sourceTotal} events</strong>
+            </div>
+            <div className="rep-source-track">
+              <span
+                className="rep-source-live"
+                style={{ width: `${livePercent}%` }}
+                title={`Live: ${source.live || 0}`}
+              />
+              <span
+                className="rep-source-buffered"
+                style={{ width: `${bufferedPercent}%` }}
+                title={`Buffered: ${source.buffered_sync || 0}`}
+              />
+            </div>
+            <div className="rep-source-legend">
+              <span>
+                <i className="dot-live" /> Live report <strong>{source.live || 0}</strong>
+                <em>{livePercent}%</em>
+              </span>
+              <span>
+                <i className="dot-buffered" /> Buffered sync{' '}
+                <strong>{source.buffered_sync || 0}</strong>
+                <em>{bufferedPercent}%</em>
+              </span>
+            </div>
+          </div>
+
+          {deviceRows.length ? (
+            <ul className="rep-device-list">
+              {deviceRows.map((row) => (
+                <li key={`${row.device_id}-${row.location_name}`}>
+                  <div className="rep-device-row-top">
+                    <span>
+                      <strong>{row.location_name}</strong>
+                      <small>{row.device_id}</small>
+                    </span>
+                    <strong>{row.count}</strong>
+                  </div>
+                  <div className="rep-device-track">
+                    <span
+                      style={{
+                        width: `${Math.round((row.count / maxDeviceCount) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="rep-empty-note">No device activity matches these filters.</p>
+          )}
+        </section>
       </div>
 
       <div className="report-grid report-export-grid">
@@ -474,14 +742,14 @@ export function ReportsPage() {
           <div className="report-card-copy">
             <h2>PDF report</h2>
             <p>
-              Printable branded document with title, generated time, timezone, applied
-              filters, summary counters, status legend, detailed event table and page
-              numbers. Capped at 3,000 rows — use CSV for complete history.
+              Color-coded branded document with an indigo header, summary cards,
+              activity mix, filter badges, detailed event table and page numbering.
+              Capped at 3,000 rows — use CSV for complete history.
             </p>
             <ul className="report-feature-list">
-              <li>Summary statistics and status definitions</li>
+              <li>Color-coded summary cards and status legend</li>
               <li>Detailed table with descriptions, contact and slot</li>
-              <li>Page footer and truncation notice when capped</li>
+              <li>Branded footer and truncation notice when capped</li>
             </ul>
           </div>
           {isAdmin ? (
@@ -512,7 +780,8 @@ export function ReportsPage() {
               <h2 className="card-title">Live report preview</h2>
             </div>
             <p className="card-subtitle">
-              Latest 10 matching events. The downloaded CSV/PDF uses the exact same filters.
+              Showing the latest {preview.length ? Math.min(preview.length, 10) : 0} of{' '}
+              {total} matching events. The downloaded CSV/PDF uses the exact same filters.
             </p>
           </div>
           <div className="report-status-legend">

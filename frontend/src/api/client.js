@@ -112,6 +112,9 @@ export const membersApi = {
   remove: (id) => api.delete(`/members/${id}/`),
   enroll: (id, payload = {}) => api.post(`/members/${id}/enroll/`, payload),
   slots: () => api.get('/fingerprint-slots/'),
+  deleteSlot: (slotNumber, payload = {}) =>
+    api.post(`/fingerprint-slots/${slotNumber}/delete/`, payload),
+  deleteCommand: (id) => api.get(`/fingerprint-slots/delete-commands/${id}/`),
 };
 
 export const logsApi = {

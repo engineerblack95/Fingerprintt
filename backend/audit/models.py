@@ -27,6 +27,8 @@ class AuditLog(models.Model):
         ENROLL_FAIL = "ENROLL_FAIL", "Enrollment failed"
         SLOT_TAKE = "SLOT_TAKE", "Slot occupied"
         SLOT_RELEASE = "SLOT_RELEASE", "Slot released"
+        SLOT_DELETE_QUEUE = "SLOT_DELETE_QUEUE", "Slot deletion queued"
+        SLOT_DELETE = "SLOT_DELETE", "Slot deleted"
         SLOT_CONFLICT = "SLOT_CONFLICT", "Slot conflict"
         COMMAND_CLAIM = "COMMAND_CLAIM", "Command claimed"
         COMMAND_RESULT = "COMMAND_RESULT", "Command result"

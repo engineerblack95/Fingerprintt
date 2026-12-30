@@ -23,6 +23,7 @@ from members.models import FingerprintSlot, FingerprintTemplate, Member
 from members.slots import (
     MAX_FINGERPRINT_SLOTS,
     SlotConflict,
+    delete_slot,
     get_slot_owner,
     occupy_slot,
     release_slot,
@@ -44,6 +45,22 @@ from .serializers import (
 from .utils import is_device_online
 
 logger = logging.getLogger(__name__)
+
+
+def _release_enroll_reservation(command, reason: str) -> None:
+    """Only enrollment commands reserve a slot; never release an occupied slot."""
+    if command.command == DeviceCommand.Command.ENROLL and command.target_slot:
+        release_slot(command.target_slot, command=command, reason=reason)
+
+
+def _expire_command(command: DeviceCommand, now) -> None:
+    command.status = DeviceCommand.Status.EXPIRED
+    command.completed_at = now
+    command.save(update_fields=["status", "completed_at"])
+    _release_enroll_reservation(
+        command,
+        f"Reservation released because command #{command.pk} expired.",
+    )
 
 
 def _lcd_text(log: EntryLog) -> tuple[str, str, str, str]:
@@ -77,29 +94,72 @@ class DeviceEventView(APIView):
 
         if data["status"] == EntryLog.Status.ENROLLED:
             slot = data.get("hardware_slot")
-            # A remote-enrollment command may be running. Associate the slot
-            # with that command's selected person and source immediately; the
-            # command result endpoint will confirm the outcome.
+            now = timezone.now()
+            # A remote-enrollment command may be running. The event confirms
+            # the sensor stored a template, but the slot only becomes occupied
+            # when the command result confirms success (or immediately for a
+            # physical-button enrollment, which has no command).
             active_command = (
                 DeviceCommand.objects.filter(
-                    device=device, status=DeviceCommand.Status.DELIVERED
+                    device=device,
+                    command=DeviceCommand.Command.ENROLL,
+                    status=DeviceCommand.Status.DELIVERED,
                 )
+                .select_related("member")
                 .order_by("-created_at")
                 .first()
             )
-            try:
-                occupy_slot(
-                    slot,
-                    member=active_command.member if active_command else None,
-                    device=device,
-                    source=(
-                        FingerprintSlot.Source.REMOTE_DASHBOARD
-                        if active_command
-                        else FingerprintSlot.Source.PHYSICAL_BUTTON
-                    ),
-                    command=active_command,
-                    request=request,
+            if active_command is not None and active_command.expires_at <= now:
+                _expire_command(active_command, now)
+                # The template was created for a remote command that is no
+                # longer valid. Do not occupy the slot; the firmware receives
+                # this rejection and removes the template from sensor memory.
+                return Response(
+                    {
+                        "detail": (
+                            "The enrollment command expired before the fingerprint "
+                            "could be confirmed. The slot was not taken."
+                        ),
+                        "slot_conflict": True,
+                    },
+                    status=status.HTTP_409_CONFLICT,
                 )
+            try:
+                if active_command is not None:
+                    row = FingerprintSlot.objects.filter(slot_number=slot).first()
+                    own_reservation = (
+                        row is not None
+                        and row.status == FingerprintSlot.Status.RESERVED
+                        and row.command_id == active_command.pk
+                    )
+                    if not own_reservation:
+                        owner, _owner_member, _row, slot_status = get_slot_owner(slot)
+                        if owner:
+                            raise SlotConflict(
+                                slot,
+                                owner,
+                                slot_status or FingerprintSlot.Status.OCCUPIED,
+                            )
+                    if (
+                        active_command.member is not None
+                        and active_command.member.hardware_slot
+                        and active_command.member.hardware_slot != slot
+                    ):
+                        raise SlotConflict(
+                            slot,
+                            f"{active_command.member.full_name} (already on slot "
+                            f"{active_command.member.hardware_slot})",
+                            FingerprintSlot.Status.OCCUPIED,
+                        )
+                    active_command.hardware_slot = slot
+                    active_command.save(update_fields=["hardware_slot"])
+                else:
+                    occupy_slot(
+                        slot,
+                        device=device,
+                        source=FingerprintSlot.Source.PHYSICAL_BUTTON,
+                        request=request,
+                    )
             except SlotConflict as exc:
                 record_audit(
                     action=AuditLog.Action.SLOT_CONFLICT,
@@ -120,9 +180,6 @@ class DeviceEventView(APIView):
                     {"detail": exc.message, "slot_conflict": True},
                     status=status.HTTP_409_CONFLICT,
                 )
-            if active_command is not None:
-                active_command.hardware_slot = slot
-                active_command.save(update_fields=["hardware_slot"])
 
         log = record_entry(
             device=device,
@@ -321,20 +378,12 @@ class DeviceCommandPollView(APIView):
             expired = list(
                 DeviceCommand.objects.filter(
                     device=device,
-                    status=DeviceCommand.Status.PENDING,
+                    status__in=DeviceCommand.ACTIVE_STATUSES,
                     expires_at__lte=now,
                 )
             )
             for expired_command in expired:
-                expired_command.status = DeviceCommand.Status.EXPIRED
-                expired_command.completed_at = now
-                expired_command.save(update_fields=["status", "completed_at"])
-                if expired_command.target_slot:
-                    release_slot(
-                        expired_command.target_slot,
-                        command=expired_command,
-                        reason=f"Reservation released because command #{expired_command.pk} expired.",
-                    )
+                _expire_command(expired_command, now)
 
             command = (
                 DeviceCommand.objects.select_for_update()
@@ -366,7 +415,10 @@ class DeviceCommandPollView(APIView):
                         "device_id": device.device_id,
                         "target_slot": command.target_slot,
                     },
-                    reason="Device claimed a queued remote enrollment command.",
+                    reason=(
+                        "Device claimed a queued "
+                        f"{command.get_command_display().lower()} command."
+                    ),
                 )
 
         device.mark_seen()
@@ -424,18 +476,122 @@ class DeviceCommandResultView(APIView):
             )
 
         if command.status == DeviceCommand.Status.EXPIRED or (
-            command.status == DeviceCommand.Status.PENDING
+            command.status in DeviceCommand.ACTIVE_STATUSES
             and command.expires_at <= now
         ):
-            if command.target_slot:
-                release_slot(
-                    command.target_slot,
-                    command=command,
-                    reason=f"Reservation released because command #{command.pk} expired.",
+            if command.status != DeviceCommand.Status.EXPIRED:
+                _expire_command(command, now)
+            else:
+                _release_enroll_reservation(
+                    command,
+                    f"Reservation released because command #{command.pk} expired.",
                 )
+            device.mark_seen()
             return Response(
-                {"detail": "This enrollment command has expired."},
+                {"detail": "This command has expired."},
                 status=status.HTTP_409_CONFLICT,
+            )
+
+        if command.command == DeviceCommand.Command.DELETE_SLOT:
+            slot_number = command.target_slot
+            conflict_detail = ""
+            if data["success"] and slot_number is not None:
+                try:
+                    delete_slot(
+                        slot_number,
+                        actor=command.requested_by,
+                        device=device,
+                        command=command,
+                        request=request,
+                        reason=(
+                            f"Remote deletion completed on {device.device_id} for "
+                            f"slot {slot_number}."
+                        ),
+                    )
+                except SlotConflict as exc:
+                    conflict_detail = exc.message
+                    command.status = DeviceCommand.Status.FAILED
+                    command.hardware_slot = None
+                    default_detail = exc.message
+                else:
+                    command.status = DeviceCommand.Status.COMPLETED
+                    command.hardware_slot = slot_number
+                    default_detail = (
+                        f"Fingerprint removed from sensor slot {slot_number}."
+                    )
+            elif data["success"]:
+                command.status = DeviceCommand.Status.FAILED
+                command.hardware_slot = None
+                default_detail = "Deletion command had no target slot."
+            else:
+                command.status = DeviceCommand.Status.FAILED
+                command.hardware_slot = None
+                default_detail = "Slot deletion did not complete on the device."
+
+            command.detail = data.get("detail", "").strip() or default_detail
+            command.completed_at = now
+            command.save(
+                update_fields=[
+                    "status",
+                    "hardware_slot",
+                    "detail",
+                    "completed_at",
+                ]
+            )
+            record_audit(
+                action=(
+                    AuditLog.Action.SLOT_CONFLICT
+                    if conflict_detail
+                    else AuditLog.Action.COMMAND_RESULT
+                ),
+                outcome=(
+                    AuditLog.Outcome.DENIED
+                    if conflict_detail
+                    else AuditLog.Outcome.SUCCESS
+                    if data["success"]
+                    else AuditLog.Outcome.FAILURE
+                ),
+                actor_type=AuditLog.ActorType.DEVICE,
+                actor_label=device.device_id,
+                source_device_id=device.device_id,
+                source_channel=AuditLog.SourceChannel.DEVICE_API,
+                request=request,
+                target_type=(
+                    AuditLog.TargetType.FINGERPRINT_SLOT
+                    if conflict_detail
+                    else AuditLog.TargetType.COMMAND
+                ),
+                target_id=(
+                    slot_number if conflict_detail else command.pk
+                ),
+                target_label=(
+                    f"Slot {slot_number}" if conflict_detail else f"Command #{command.pk}"
+                ),
+                old_value=(
+                    {"slot_number": slot_number, "status": "DELETE_QUEUED"}
+                    if slot_number is not None
+                    else None
+                ),
+                new_value={
+                    "status": command.status,
+                    "slot_number": slot_number,
+                    "hardware_slot": command.hardware_slot,
+                    "member_id": command.member_id,
+                    "device_id": device.device_id,
+                },
+                reason=command.detail,
+            )
+            device.mark_seen()
+            return Response(
+                {
+                    "detail": command.detail,
+                    "command": DeviceCommandSerializer(command).data,
+                },
+                status=(
+                    status.HTTP_409_CONFLICT
+                    if conflict_detail
+                    else status.HTTP_200_OK
+                ),
             )
 
         if data["success"]:
@@ -462,7 +618,7 @@ class DeviceCommandResultView(APIView):
                         "completed_at",
                     ]
                 )
-                if command.target_slot and command.target_slot != reported_slot:
+                if command.target_slot:
                     release_slot(
                         command.target_slot,
                         command=command,
@@ -688,15 +844,7 @@ class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
                     )
                 )
                 for stale_command in stale:
-                    stale_command.status = DeviceCommand.Status.EXPIRED
-                    stale_command.completed_at = now
-                    stale_command.save(update_fields=["status", "completed_at"])
-                    if stale_command.target_slot:
-                        release_slot(
-                            stale_command.target_slot,
-                            command=stale_command,
-                            reason=f"Reservation released because command #{stale_command.pk} expired.",
-                        )
+                    _expire_command(stale_command, now)
 
                 active = (
                     DeviceCommand.objects.filter(
@@ -708,6 +856,18 @@ class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
                     .first()
                 )
                 if active is not None:
+                    if active.command != DeviceCommand.Command.ENROLL:
+                        return Response(
+                            {
+                                "detail": (
+                                    "This device is already running a slot deletion "
+                                    "command. Wait for it to finish before enrolling "
+                                    "a fingerprint."
+                                ),
+                                "command": DeviceCommandSerializer(active).data,
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
                     if active.status == DeviceCommand.Status.DELIVERED:
                         detail = "This device is already running an enrollment command."
                     else:

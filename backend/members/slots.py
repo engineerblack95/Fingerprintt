@@ -8,7 +8,7 @@ from accounts.permissions import is_administrator  # noqa: F401 - re-export conv
 from audit.models import AuditLog
 from audit.services import record_audit
 
-from .models import FingerprintSlot, Member
+from .models import FingerprintSlot, FingerprintTemplate, Member
 
 MAX_FINGERPRINT_SLOTS = 127
 
@@ -144,6 +144,8 @@ def sync_member_slot(member, previous_slot=None, *, source=None, record=True, ac
 def release_slot(slot_number, *, member=None, command=None, reason="", actor=None, request=None, record=True):
     qs = FingerprintSlot.objects.filter(slot_number=slot_number)
     if command is not None:
+        # Releasing a command reservation must never delete an occupied slot.
+        qs = qs.filter(status=FingerprintSlot.Status.RESERVED)
         qs = qs.filter(Q(command=command) | Q(command__isnull=True))
     if member is not None:
         qs = qs.filter(Q(member=member) | Q(member__isnull=True))
@@ -170,6 +172,125 @@ def release_slot(slot_number, *, member=None, command=None, reason="", actor=Non
             request=request,
         )
     return True
+
+
+def delete_slot(
+    slot_number,
+    *,
+    actor=None,
+    request=None,
+    reason="",
+    device=None,
+    command=None,
+    record=True,
+):
+    """Erase a slot from the database and detach its owner after sensor deletion.
+
+    Called only after the terminal confirms the AS608 template was removed (or
+    was already empty). Removes the registry row, clears ``Member.hardware_slot``
+    and deletes the owner's encrypted template copies so the slot is free across
+    the whole system. Historical EntryLog rows are intentionally kept as the
+    audit record of past access events.
+    """
+    slot_number = int(slot_number)
+    if not 1 <= slot_number <= MAX_FINGERPRINT_SLOTS:
+        raise ValueError("Slot must be between 1 and 127.")
+
+    with transaction.atomic():
+        row = (
+            FingerprintSlot.objects.select_for_update()
+            .filter(slot_number=slot_number)
+            .first()
+        )
+        if row is not None and row.status == FingerprintSlot.Status.RESERVED:
+            raise SlotConflict(slot_number, "an active enrollment command", row.status)
+
+        members = list(
+            Member.objects.select_for_update().filter(hardware_slot=slot_number)
+        )
+        if (
+            row is not None
+            and row.member_id
+            and row.member not in members
+            and row.member.hardware_slot in (None, slot_number)
+        ):
+            members.append(row.member)
+
+        owner_member = row.member if row is not None and row.member_id else (
+            members[0] if members else None
+        )
+        device_id = (
+            row.device.device_id
+            if row is not None and row.device_id and row.device is not None
+            else device.device_id if device is not None else ""
+        )
+        old_value = {
+            "slot_number": slot_number,
+            "status": row.status if row is not None else FingerprintSlot.Status.OCCUPIED,
+            "member_id": owner_member.pk if owner_member else None,
+            "member_name": owner_member.full_name if owner_member else "",
+            "source": row.source if row is not None else "",
+            "device_id": device_id,
+        }
+
+        templates_deleted = 0
+        cleared_members = []
+        for member in members:
+            deleted_count = FingerprintTemplate.objects.filter(member=member).delete()[0]
+            templates_deleted += deleted_count
+            update_fields = []
+            if member.hardware_slot == slot_number:
+                member.hardware_slot = None
+                update_fields.append("hardware_slot")
+            if update_fields:
+                member.updated_at = timezone.now()
+                update_fields.append("updated_at")
+                member.save(update_fields=update_fields)
+            cleared_members.append(member.pk)
+
+        row_deleted = False
+        if row is not None:
+            row.delete()
+            row_deleted = True
+
+        changed = row_deleted or bool(cleared_members)
+        new_value = {
+            "slot_number": slot_number,
+            "status": "FREE",
+            "member_ids_cleared": cleared_members,
+            "templates_deleted": templates_deleted,
+            "sensor_deleted": bool(device is not None or command is not None),
+        }
+        if record and changed:
+            record_audit(
+                action=AuditLog.Action.SLOT_DELETE,
+                target_type=AuditLog.TargetType.FINGERPRINT_SLOT,
+                target_id=slot_number,
+                target_label=f"Slot {slot_number}",
+                old_value=old_value,
+                new_value=new_value,
+                reason=(
+                    reason
+                    or f"Fingerprint slot {slot_number} deleted from sensor memory, "
+                    "database and member profile."
+                ),
+                actor=actor,
+                request=request,
+                metadata={
+                    "sensor_deleted": bool(device is not None or command is not None),
+                    "command_id": command.pk if command is not None else None,
+                    "device_id": device_id,
+                },
+            )
+        return {
+            "slot_number": slot_number,
+            "deleted": changed,
+            "row_deleted": row_deleted,
+            "members_cleared": cleared_members,
+            "templates_deleted": templates_deleted,
+            "old_value": old_value,
+            "new_value": new_value,
+        }
 
 
 def reserve_slot(slot_number, command, *, record=True, request=None, actor=None):
@@ -313,34 +434,64 @@ def occupy_slot(
 
 
 def slot_summary():
-    occupied_qs = FingerprintSlot.objects.filter(status=FingerprintSlot.Status.OCCUPIED)
+    occupied_rows = list(
+        FingerprintSlot.objects.filter(status=FingerprintSlot.Status.OCCUPIED)
+        .select_related("member", "device")
+        .order_by("slot_number")
+    )
+    rows_by_slot = {row.slot_number: row for row in occupied_rows}
+    members_by_slot = {
+        member.hardware_slot: member
+        for member in Member.objects.exclude(hardware_slot__isnull=True)
+    }
     reserved_count = FingerprintSlot.objects.filter(
         status=FingerprintSlot.Status.RESERVED
     ).count()
-    occupied_count = occupied_qs.count()
-    # Include any legacy Member.hardware_slot values that were not backfilled.
-    legacy_slots = set(
-        Member.objects.exclude(hardware_slot__isnull=True).values_list(
-            "hardware_slot", flat=True
+
+    # Include both registry rows and any legacy Member.hardware_slot values that
+    # were not backfilled, so every taken slot can be inspected and deleted.
+    occupied_items = []
+    for number in sorted(set(rows_by_slot) | set(members_by_slot)):
+        row = rows_by_slot.get(number)
+        member = members_by_slot.get(number) or (
+            row.member if row is not None and row.member_id else None
         )
-    )
-    registry_slots = set(occupied_qs.values_list("slot_number", flat=True))
-    occupied = len(legacy_slots | registry_slots)
+        enrolled_at = (
+            row.enrolled_at
+            if row is not None and row.enrolled_at
+            else member.updated_at if member is not None else None
+        )
+        occupied_items.append(
+            {
+                "slot_number": number,
+                "status": FingerprintSlot.Status.OCCUPIED,
+                "source": (
+                    row.source
+                    if row is not None
+                    else FingerprintSlot.Source.MANUAL_ASSIGNMENT
+                ),
+                "member_id": member.pk if member is not None else None,
+                "member_name": (
+                    (member.full_name or member.username)
+                    if member is not None
+                    else "Unassigned"
+                ),
+                "device_id": (
+                    row.device.device_id
+                    if row is not None and row.device_id and row.device is not None
+                    else ""
+                ),
+                "enrolled_at": enrolled_at.isoformat() if enrolled_at else None,
+            }
+        )
+
+    occupied = len(occupied_items)
     available = max(0, MAX_FINGERPRINT_SLOTS - occupied - reserved_count)
-    recent = list(
-        occupied_qs.select_related("member")
-        .order_by("-enrolled_at")[:5]
-        .values(
-            "slot_number",
-            "status",
-            "source",
-            "enrolled_at",
-            "updated_at",
-            "member_id",
-            "member__full_name",
-            "device__device_id",
-        )
-    )
+    recent = sorted(
+        occupied_items,
+        key=lambda item: item["enrolled_at"] or "",
+        reverse=True,
+    )[:5]
     return {
         "total": MAX_FINGERPRINT_SLOTS,
         "occupied": occupied,
@@ -348,16 +499,6 @@ def slot_summary():
         "available": available,
         "percent_used": round((occupied / MAX_FINGERPRINT_SLOTS) * 100, 1),
         "last_updated": timezone.now().isoformat(),
-        "recent": [
-            {
-                "slot_number": row["slot_number"],
-                "status": row["status"],
-                "source": row["source"],
-                "member_id": row["member_id"],
-                "member_name": row["member__full_name"] or "Unassigned",
-                "device_id": row["device__device_id"] or "",
-                "enrolled_at": row["enrolled_at"].isoformat() if row["enrolled_at"] else None,
-            }
-            for row in recent
-        ],
+        "recent": recent,
+        "occupied_slots": occupied_items,
     }
