@@ -184,13 +184,14 @@ def delete_slot(
     command=None,
     record=True,
 ):
-    """Erase a slot from the database and detach its owner after sensor deletion.
+    """Erase a slot from the database and detach its owner immediately.
 
-    Called only after the terminal confirms the AS608 template was removed (or
-    was already empty). Removes the registry row, clears ``Member.hardware_slot``
-    and deletes the owner's encrypted template copies so the slot is free across
-    the whole system. Historical EntryLog rows are intentionally kept as the
-    audit record of past access events.
+    Used when an administrator requests deletion, while the queued
+    ``DELETE_SLOT`` device command erases the physical AS608 template on its
+    next poll. Removes the registry row, clears ``Member.hardware_slot`` and
+    deletes the owner's encrypted template copies so the slot is free across
+    the whole system at once. Historical EntryLog rows are intentionally kept
+    as the audit record of past access events.
     """
     slot_number = int(slot_number)
     if not 1 <= slot_number <= MAX_FINGERPRINT_SLOTS:

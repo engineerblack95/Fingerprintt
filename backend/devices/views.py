@@ -23,7 +23,6 @@ from members.models import FingerprintSlot, FingerprintTemplate, Member
 from members.slots import (
     MAX_FINGERPRINT_SLOTS,
     SlotConflict,
-    delete_slot,
     get_slot_owner,
     occupy_slot,
     release_slot,
@@ -494,31 +493,17 @@ class DeviceCommandResultView(APIView):
 
         if command.command == DeviceCommand.Command.DELETE_SLOT:
             slot_number = command.target_slot
-            conflict_detail = ""
+            # The slot is removed from the dashboard, registry, member profile
+            # and encrypted templates as soon as deletion is requested. This
+            # result only records whether the terminal erased physical sensor
+            # memory. Never delete a newer slot record that may have been
+            # enrolled after the original request.
             if data["success"] and slot_number is not None:
-                try:
-                    delete_slot(
-                        slot_number,
-                        actor=command.requested_by,
-                        device=device,
-                        command=command,
-                        request=request,
-                        reason=(
-                            f"Remote deletion completed on {device.device_id} for "
-                            f"slot {slot_number}."
-                        ),
-                    )
-                except SlotConflict as exc:
-                    conflict_detail = exc.message
-                    command.status = DeviceCommand.Status.FAILED
-                    command.hardware_slot = None
-                    default_detail = exc.message
-                else:
-                    command.status = DeviceCommand.Status.COMPLETED
-                    command.hardware_slot = slot_number
-                    default_detail = (
-                        f"Fingerprint removed from sensor slot {slot_number}."
-                    )
+                command.status = DeviceCommand.Status.COMPLETED
+                command.hardware_slot = slot_number
+                default_detail = (
+                    f"Fingerprint erased from sensor slot {slot_number}."
+                )
             elif data["success"]:
                 command.status = DeviceCommand.Status.FAILED
                 command.hardware_slot = None
@@ -526,7 +511,7 @@ class DeviceCommandResultView(APIView):
             else:
                 command.status = DeviceCommand.Status.FAILED
                 command.hardware_slot = None
-                default_detail = "Slot deletion did not complete on the device."
+                default_detail = "Sensor slot erasure did not complete on the device."
 
             command.detail = data.get("detail", "").strip() or default_detail
             command.completed_at = now
@@ -539,15 +524,9 @@ class DeviceCommandResultView(APIView):
                 ]
             )
             record_audit(
-                action=(
-                    AuditLog.Action.SLOT_CONFLICT
-                    if conflict_detail
-                    else AuditLog.Action.COMMAND_RESULT
-                ),
+                action=AuditLog.Action.COMMAND_RESULT,
                 outcome=(
-                    AuditLog.Outcome.DENIED
-                    if conflict_detail
-                    else AuditLog.Outcome.SUCCESS
+                    AuditLog.Outcome.SUCCESS
                     if data["success"]
                     else AuditLog.Outcome.FAILURE
                 ),
@@ -556,17 +535,9 @@ class DeviceCommandResultView(APIView):
                 source_device_id=device.device_id,
                 source_channel=AuditLog.SourceChannel.DEVICE_API,
                 request=request,
-                target_type=(
-                    AuditLog.TargetType.FINGERPRINT_SLOT
-                    if conflict_detail
-                    else AuditLog.TargetType.COMMAND
-                ),
-                target_id=(
-                    slot_number if conflict_detail else command.pk
-                ),
-                target_label=(
-                    f"Slot {slot_number}" if conflict_detail else f"Command #{command.pk}"
-                ),
+                target_type=AuditLog.TargetType.COMMAND,
+                target_id=command.pk,
+                target_label=f"Command #{command.pk}",
                 old_value=(
                     {"slot_number": slot_number, "status": "DELETE_QUEUED"}
                     if slot_number is not None
@@ -587,11 +558,7 @@ class DeviceCommandResultView(APIView):
                     "detail": command.detail,
                     "command": DeviceCommandSerializer(command).data,
                 },
-                status=(
-                    status.HTTP_409_CONFLICT
-                    if conflict_detail
-                    else status.HTTP_200_OK
-                ),
+                status=status.HTTP_200_OK,
             )
 
         if data["success"]:

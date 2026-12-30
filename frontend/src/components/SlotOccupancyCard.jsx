@@ -25,13 +25,15 @@ const SOURCE_LABELS = {
 function statusHint(pendingDelete) {
   switch (pendingDelete.status) {
     case 'PENDING':
-      return `Waiting for ${pendingDelete.deviceId || 'the device'} to pick up the command.`;
+      return `Removed from the dashboard, database and member profile. Waiting for ${pendingDelete.deviceId || 'the device'} to erase sensor memory.`;
     case 'DELIVERED':
-      return 'The terminal is erasing the fingerprint from AS608 sensor memory…';
+      return 'Removed from the system. The terminal is erasing the fingerprint from AS608 sensor memory…';
     case 'EXPIRED':
-      return 'The command expired before the device confirmed it. The slot was not cleared.';
+      return 'Removed from the system, but sensor cleanup expired before the device confirmed it. The remaining sensor template can no longer grant access.';
     case 'FAILED':
-      return pendingDelete.detail || 'The device could not erase this slot.';
+      return pendingDelete.detail
+        ? `Removed from the system, but sensor cleanup failed: ${pendingDelete.detail}`
+        : 'Removed from the system, but the device could not erase sensor memory. The remaining sensor template can no longer grant access.';
     default:
       return pendingDelete.detail || 'Processing…';
   }
@@ -73,7 +75,7 @@ export function SlotOccupancyCard({
         if (confirmSlot.device_id) {
           setSelectedDeviceId(confirmSlot.device_id);
         } else if (list.length) {
-          setSelectedDeviceId(String(list[0].id));
+          setSelectedDeviceId(list[0].device_id || String(list[0].id));
         }
       })
       .catch(() => {
@@ -103,7 +105,7 @@ export function SlotOccupancyCard({
         if (status === 'COMPLETED') {
           finished = true;
           toast.success(
-            `Slot ${data.slot_number} was erased from sensor memory and removed from the system.`,
+            `Slot ${data.slot_number} was deleted from the system and erased from sensor memory.`,
           );
           setPendingDelete(null);
           onChanged?.();
@@ -112,8 +114,7 @@ export function SlotOccupancyCard({
         if (status === 'FAILED' || status === 'EXPIRED') {
           finished = true;
           toast.error(
-            command.detail ||
-              `Slot ${data.slot_number} deletion ${status.toLowerCase()}.`,
+            `Slot ${data.slot_number} is already removed from the system, but sensor cleanup ${status.toLowerCase()}${command.detail ? `: ${command.detail}` : '.'}`,
           );
           setPendingDelete(null);
           onChanged?.();
@@ -176,15 +177,18 @@ export function SlotOccupancyCard({
         deviceId: data.device_id,
         deviceOnline: data.device_online,
       });
-      toast.info(
+      // The backend removes the slot from the dashboard/database immediately;
+      // refresh stats right away while sensor cleanup finishes in the background.
+      onChanged?.();
+      toast.success(
         data.device_online
-          ? `Deletion queued for slot ${slotNumber}. Waiting for ${data.device_id} to confirm…`
-          : `Deletion queued for slot ${slotNumber}, but ${data.device_id} is offline. It will run when the device reconnects or expire automatically.`,
+          ? `Slot ${slotNumber} deleted from the system. ${data.device_id} is erasing sensor memory now…`
+          : `Slot ${slotNumber} deleted from the system. ${data.device_id} is offline; sensor memory will be erased when it reconnects (or cleanup expires).`,
       );
     } catch (deleteFailure) {
       const message = getErrorMessage(
         deleteFailure,
-        'Could not queue slot deletion.',
+        'Could not delete slot.',
       );
       setDeleteError(message);
       toast.error(message);
@@ -264,7 +268,10 @@ export function SlotOccupancyCard({
               <AlertTriangle size={17} />
             )}
             <div>
-              <strong>Deleting slot {pendingDelete.slotNumber}…</strong>
+              <strong>
+                Slot {pendingDelete.slotNumber} deleted
+                {pendingSlotBusy ? ' — erasing sensor memory…' : ' — sensor cleanup incomplete'}
+              </strong>
               <span>{statusHint(pendingDelete)}</span>
             </div>
           </div>
@@ -349,7 +356,7 @@ export function SlotOccupancyCard({
               ) : (
                 <Trash2 size={16} />
               )}
-              {deleting ? 'Queueing deletion…' : 'Delete slot everywhere'}
+              {deleting ? 'Deleting slot…' : 'Delete slot everywhere'}
             </button>
           </>
         }
@@ -399,7 +406,7 @@ export function SlotOccupancyCard({
                     disabled={deleting}
                   >
                     {devices.map((device) => (
-                      <option key={device.id} value={String(device.id)}>
+                      <option key={device.id} value={device.device_id}>
                         {device.location_name} · {device.device_id}
                         {device.is_online ? ' · online' : ' · offline'}
                       </option>

@@ -34,7 +34,7 @@ const char* CLOUD_COMMAND_RESULT_URL = "https://fingerprint-backend-7032.onrende
 const char* DEVICE_API_KEY = "2ES3ry9YFm_DZPvTsy533IeCWom1TFBhuJeyqwyLCKQ";
 const char* DEVICE_ID = "ESP32-01";
 
-const unsigned long COMMAND_POLL_INTERVAL_MS = 3000;
+const unsigned long COMMAND_POLL_INTERVAL_MS = 1000;
 const int DISCOVERY_PORT = 8888;
 
 // ==========================================
@@ -311,7 +311,7 @@ void performRemoteSlotDelete(int commandId, int commandSource, int targetSlot) {
               targetSlot >= 1 && targetSlot <= 127
                 ? "Slot " + String(targetSlot)
                 : "Invalid slot");
-  delay(900);
+  delay(120);
 
   if (targetSlot < 1 || targetSlot > 127) {
     sendCommandResult(commandSource, commandId, false, 0,

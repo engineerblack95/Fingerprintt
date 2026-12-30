@@ -98,13 +98,14 @@ Admin triggers remote enrollment (large button on Devices page, or physical GPIO
 
 Admin deletes a taken slot from the dashboard slot card (assigned, orphaned or legacy)
   └─ POST /api/fingerprint-slots/{slot}/delete/   (admin/staff JWT, optional device_id)
+       ├─ immediately clears FingerprintSlot, Member.hardware_slot and encrypted
+       │  FingerprintTemplate copies and audits SLOT_DELETE (plus SLOT_DELETE_QUEUE)
        └─ queues DeviceCommand(command=DELETE_SLOT, target_slot={slot})
   └─ device idle loop polls POST /api/device/commands/ and claims the command
        └─ firmware erases the AS608 model with finger.deleteModel(slot)
        └─ reports SUCCESS / failure via POST /api/device/commands/result/
-       └─ only on confirmed SUCCESS: backend clears FingerprintSlot,
-          Member.hardware_slot, encrypted FingerprintTemplate copies and audits
-          SLOT_DELETE. Failure/expiry leaves the slot and member intact.
+       └─ result marks the cleanup command COMPLETED or FAILED; the slot was
+          already removed from the dashboard and database immediately.
 ```
 
 **Why edge matching?**
@@ -704,23 +705,26 @@ Returns the same `user` object. Requires a bearer token.
 | `POST` | `/api/members/{id}/enroll/` | Queue/upload template |
 | `GET` | `/api/members/{id}/fingerprints/` | Template counts |
 | `GET` | `/api/fingerprint-slots/` | Full 1–127 slot map with status/owner |
-| `POST` | `/api/fingerprint-slots/{slot}/delete/` | Queue physical + database deletion of any taken slot (admin/staff only) |
+| `POST` | `/api/fingerprint-slots/{slot}/delete/` | Delete any taken slot from the system immediately and queue physical sensor erasure (admin/staff only) |
 | `GET` | `/api/fingerprint-slots/delete-commands/{id}/` | Status of a queued slot-deletion command |
 
 **Remote slot deletion**
 
 `POST /api/fingerprint-slots/{slot}/delete/` is accepted for administrators and
 staff. It finds the owning device from the registry, an optional explicit
-`device_id`, the single registered device, or the latest enrollment log; if
-multiple devices remain ambiguous it returns `400` asking for `device_id`. A
-`DELETE_SLOT` command is queued and audited as `SLOT_DELETE_QUEUE`. While a
-deletion is active the endpoint returns the existing command (or a conflict if
-an enrollment/other deletion is active). The terminal erases the AS608 model;
-only after a confirmed success result does the backend call `delete_slot()` to
-remove the `FingerprintSlot` row, clear `Member.hardware_slot` and encrypted
-`FingerprintTemplate` copies, and write `SLOT_DELETE`. Failure or expiry leaves
-the slot, member assignment and templates untouched. The status endpoint also
-auto-expires stale commands. Historical `EntryLog` rows are never deleted.
+`device_id` (hardware device ID; numeric database IDs from older clients are
+also accepted), the single registered device, or the latest enrollment log; if
+multiple devices remain ambiguous it returns `400` asking for `device_id`. The
+slot is erased from the system immediately: `delete_slot()` removes the
+`FingerprintSlot` row, clears `Member.hardware_slot`, deletes encrypted
+`FingerprintTemplate` copies and audits `SLOT_DELETE`. At the same time a
+short-lived `DELETE_SLOT` command is queued (audited as `SLOT_DELETE_QUEUE`) so
+the terminal erases the physical AS608 model on its next poll. While that
+sensor cleanup is active the endpoint returns the existing command, and a
+failure or expiry only marks the cleanup command failed/expired — the slot is
+already gone from the dashboard/database and its stale sensor template can no
+longer grant access. The status endpoint also auto-expires stale commands.
+Historical `EntryLog` rows are never deleted.
 
 **Slot uniqueness**
 
@@ -1728,13 +1732,14 @@ python manage.py send_test_email
     occupancy. Physical-button `ENROLLED` events still occupy immediately.
     Failed, rejected or expired remote enrollments never permanently take a
     slot (expiry releases only `RESERVED` reservations, never `OCCUPIED` rows).
-  - Administrators can queue remote deletion of any taken slot (assigned,
-    unassigned/orphaned or legacy) via `POST /api/fingerprint-slots/{slot}/delete/`.
-    The firmware erases the sensor model (`deleteModel`/`loadModel`) and
-    reports the result; the backend clears the registry, member assignment and
-    encrypted templates only after confirmed success and audits
-    `SLOT_DELETE_QUEUE`/`SLOT_DELETE`. Failed or expired delete commands leave
-    the slot intact.
+  - Administrators can delete any taken slot (assigned, unassigned/orphaned or
+    legacy) via `POST /api/fingerprint-slots/{slot}/delete/`. The backend
+    immediately clears the slot registry, member assignment and encrypted
+    templates and audits `SLOT_DELETE_QUEUE`/`SLOT_DELETE`; the queued
+    `DELETE_SLOT` command asks the firmware to erase the sensor model
+    (`deleteModel`/`loadModel`) and records cleanup success/failure. A failed or
+    expired cleanup command does not restore the deleted slot, and its leftover
+    sensor template resolves to denied/unknown access.
   - Firmware (`ESP32_Firmware/ESP32_Firmware.ino`) still performs duplicate
     finger detection before storing, reads `target_slot` from the command poll,
     verifies that slot is free on the sensor with `loadModel`, and on a `409`
@@ -1801,9 +1806,11 @@ python manage.py send_test_email
   `occupied / 127` number, percentage progress bar, Taken / Available /
   Reserved metrics and the full taken-slot list. Administrators see a Delete
   action on every taken slot; the confirmation dialog loads devices (selector
-  shown when multiple exist), warns that the AS608 template and database
-  records will be erased, queues `DELETE_SLOT` and polls live command status.
-  It refreshes after live WebSocket events and after deletion.
+  shown when multiple exist, sending the hardware `device_id`), warns that the
+  AS608 template and database records will be erased, deletes the slot from
+  the system immediately, queues sensor cleanup (`DELETE_SLOT`) and polls live
+  cleanup status. It refreshes the dashboard immediately after deletion and
+  after live WebSocket events.
 - Dashboard charts are interactive and use the shared palette (Member
   `#16a34a`, Visitor `#2563eb`, Unknown `#dc2626`, Enrolled `#d97706`,
   primary indigo `#4f46e5`): the 7-day traffic chart supports series toggles,

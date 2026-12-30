@@ -171,7 +171,20 @@ class DeviceEventSerializer(serializers.Serializer):
             if member is None and member_id not in (None, 0):
                 member = Member.objects.filter(pk=member_id).first()
             if member is None and hardware_slot is not None:
-                member = Member.objects.filter(pk=hardware_slot).first()
+                # Legacy installations kept slot == Member pk. Only honour
+                # that fallback when the candidate is not mapped to another
+                # slot and still has template data; otherwise a stale sensor
+                # template left after slot deletion could unlock an unrelated
+                # member whose primary key happens to match the slot number.
+                candidate = Member.objects.filter(pk=hardware_slot).first()
+                if candidate is not None and candidate.hardware_slot == hardware_slot:
+                    member = candidate
+                elif (
+                    candidate is not None
+                    and candidate.hardware_slot is None
+                    and candidate.fingerprints.exists()
+                ):
+                    member = candidate
 
             if member is None:
                 # A local sensor match without a dashboard person is an

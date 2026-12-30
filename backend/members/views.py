@@ -28,6 +28,7 @@ from .serializers import (
 from .slots import (
     MAX_FINGERPRINT_SLOTS,
     SlotConflict,
+    delete_slot,
     release_slot,
     sync_member_slot,
 )
@@ -346,6 +347,36 @@ class FingerprintSlotDeleteView(APIView):
                     {"detail": detail},
                     status=status.HTTP_409_CONFLICT,
                 )
+            # Deleting removes the slot from the database immediately while the
+            # physical erase command is still pending/completing. Repeated
+            # requests during that window should return the same command
+            # instead of "already free".
+            active_delete = (
+                DeviceCommand.objects.select_related("device")
+                .filter(
+                    command=DeviceCommand.Command.DELETE_SLOT,
+                    target_slot=slot_number,
+                    status__in=DeviceCommand.ACTIVE_STATUSES,
+                    expires_at__gt=now,
+                )
+                .order_by("-created_at")
+                .first()
+            )
+            if active_delete is not None:
+                return Response(
+                    {
+                        "detail": (
+                            f"Slot {slot_number} was already deleted from the system. "
+                            f"Sensor erase is still pending on {active_delete.device.device_id}."
+                        ),
+                        "command": DeviceCommandSerializer(active_delete).data,
+                        "device_id": active_delete.device.device_id,
+                        "device_online": is_device_online(active_delete.device, now),
+                        "slot_deleted": True,
+                        "slot_number": slot_number,
+                    },
+                    status=status.HTTP_200_OK,
+                )
             if (row is None or row.status != FingerprintSlot.Status.OCCUPIED) and member is None:
                 return Response(
                     {"detail": f"Slot {slot_number} is already free."},
@@ -362,6 +393,10 @@ class FingerprintSlotDeleteView(APIView):
                 device = row.device
             elif requested_device_id:
                 device = Device.objects.filter(device_id=requested_device_id).first()
+                # Older dashboard builds sent the numeric Device primary key in
+                # device_id; accept it as a compatibility fallback.
+                if device is None and requested_device_id.isdigit():
+                    device = Device.objects.filter(pk=int(requested_device_id)).first()
                 if device is None:
                     return Response(
                         {"detail": f"Unknown device_id: {requested_device_id}."},
@@ -428,22 +463,6 @@ class FingerprintSlotDeleteView(APIView):
                 .first()
             )
             if active is not None:
-                if (
-                    active.command == DeviceCommand.Command.DELETE_SLOT
-                    and active.target_slot == slot_number
-                ):
-                    return Response(
-                        {
-                            "detail": (
-                                f"Slot {slot_number} deletion is already queued or "
-                                f"running on {device.device_id}."
-                            ),
-                            "command": DeviceCommandSerializer(active).data,
-                            "device_id": device.device_id,
-                            "device_online": is_device_online(device, now),
-                        },
-                        status=status.HTTP_200_OK,
-                    )
                 detail = (
                     f"This device is already running a "
                     f"{active.get_command_display().lower()} command. Wait for "
@@ -512,15 +531,31 @@ class FingerprintSlotDeleteView(APIView):
                 metadata={"command_id": command.pk},
             )
 
+            # Remove the slot from the dashboard, database, member profile and
+            # encrypted template archive immediately. The queued DELETE_SLOT
+            # command performs the physical AS608 erase on the terminal's next
+            # poll (and confirms completion in DeviceCommandResultView).
+            delete_slot(
+                slot_number,
+                actor=request.user,
+                request=request,
+                device=device,
+                command=command,
+                reason=(
+                    f"Slot {slot_number} deleted from the system; sensor erase "
+                    f"queued on {device.device_id}."
+                ),
+            )
+
         online = is_device_online(device, now)
         ttl_minutes = max(1, round(settings.DEVICE_COMMAND_TTL_SECONDS / 60))
         detail = (
-            f"Slot {slot_number} deletion queued. The device will erase the "
-            "fingerprint from sensor memory on its next poll."
+            f"Slot {slot_number} was deleted from the system. The fingerprint "
+            f"will be erased from {device.device_id} sensor memory on its next poll."
         )
         if not online:
             detail += (
-                f" The device is currently offline; this command expires in "
+                f" The device is currently offline; sensor cleanup expires in "
                 f"{ttl_minutes} minute(s)."
             )
         return Response(
@@ -529,6 +564,8 @@ class FingerprintSlotDeleteView(APIView):
                 "command": DeviceCommandSerializer(command).data,
                 "device_id": device.device_id,
                 "device_online": online,
+                "slot_deleted": True,
+                "slot_number": slot_number,
             },
             status=status.HTTP_201_CREATED,
         )
@@ -558,8 +595,8 @@ class SlotDeleteStatusView(APIView):
             command.status = DeviceCommand.Status.EXPIRED
             command.completed_at = now
             command.detail = (
-                "Deletion command expired before the device confirmed it. "
-                "The slot was not cleared."
+                "Slot was deleted from the system, but sensor cleanup expired "
+                "before the device confirmed the erase."
             )
             command.save(update_fields=["status", "completed_at", "detail"])
         return Response(

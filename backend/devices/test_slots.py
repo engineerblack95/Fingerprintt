@@ -340,7 +340,7 @@ class DeviceSlotEnforcementTests(APITestCase):
         self.bob.refresh_from_db()
         self.assertIsNone(self.bob.hardware_slot)
 
-    def test_admin_queues_slot_deletion_and_device_erases_everywhere(self):
+    def test_admin_slot_delete_removes_everything_immediately_and_queues_sensor_erase(self):
         FingerprintTemplate.objects.create(
             member=self.alice, template_data=b"encrypted-template"
         )
@@ -354,13 +354,30 @@ class DeviceSlotEnforcementTests(APITestCase):
         self.client.force_authenticate(self.admin)
         response = self.client.post("/api/fingerprint-slots/3/delete/", {"device_id": "ESP32-SLOT1"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(response.data["slot_deleted"])
+        self.assertEqual(response.data["slot_number"], 3)
         command_id = response.data["command"]["id"]
         self.assertEqual(response.data["command"]["command"], "DELETE_SLOT")
         self.assertEqual(response.data["command"]["target_slot"], 3)
         self.assertEqual(response.data["device_id"], "ESP32-SLOT1")
+
+        # The slot disappears from the system immediately, before the device
+        # has polled or confirmed the physical erase.
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=3).exists())
+        self.alice.refresh_from_db()
+        self.assertIsNone(self.alice.hardware_slot)
+        self.assertFalse(FingerprintTemplate.objects.filter(member=self.alice).exists())
+        self.assertTrue(EntryLog.objects.filter(pk=historical.pk).exists())
         self.assertTrue(
             AuditLog.objects.filter(
                 action=AuditLog.Action.SLOT_DELETE_QUEUE,
+                target_type=AuditLog.TargetType.FINGERPRINT_SLOT,
+                target_id="3",
+            ).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action=AuditLog.Action.SLOT_DELETE,
                 target_type=AuditLog.TargetType.FINGERPRINT_SLOT,
                 target_id="3",
             ).exists()
@@ -388,13 +405,6 @@ class DeviceSlotEnforcementTests(APITestCase):
         self.assertIsNone(self.alice.hardware_slot)
         self.assertFalse(FingerprintTemplate.objects.filter(member=self.alice).exists())
         self.assertTrue(EntryLog.objects.filter(pk=historical.pk).exists())
-        self.assertTrue(
-            AuditLog.objects.filter(
-                action=AuditLog.Action.SLOT_DELETE,
-                target_type=AuditLog.TargetType.FINGERPRINT_SLOT,
-                target_id="3",
-            ).exists()
-        )
         self.assertTrue(
             AuditLog.objects.filter(
                 action=AuditLog.Action.COMMAND_RESULT,
@@ -428,6 +438,7 @@ class DeviceSlotEnforcementTests(APITestCase):
         response = self.client.post("/api/fingerprint-slots/40/delete/", {"device_id": "ESP32-SLOT1"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         command_id = response.data["command"]["id"]
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=40).exists())
         self._post_device("/api/device/commands/", {"device_id": "ESP32-SLOT1"})
         result = self._post_device(
             "/api/device/commands/result/",
@@ -439,12 +450,14 @@ class DeviceSlotEnforcementTests(APITestCase):
             },
         )
         self.assertEqual(result.status_code, status.HTTP_200_OK)
+        self.assertEqual(result.data["command"]["status"], "COMPLETED")
         self.assertFalse(FingerprintSlot.objects.filter(slot_number=40).exists())
 
-    def test_failed_slot_delete_keeps_slot_and_owner(self):
+    def test_failed_sensor_delete_keeps_system_slot_deleted(self):
         self.client.force_authenticate(self.admin)
         response = self.client.post("/api/fingerprint-slots/3/delete/", {"device_id": "ESP32-SLOT1"}, format="json")
         command_id = response.data["command"]["id"]
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=3).exists())
         self._post_device("/api/device/commands/", {"device_id": "ESP32-SLOT1"})
         result = self._post_device(
             "/api/device/commands/result/",
@@ -457,9 +470,9 @@ class DeviceSlotEnforcementTests(APITestCase):
         )
         self.assertEqual(result.status_code, status.HTTP_200_OK)
         self.assertEqual(result.data["command"]["status"], "FAILED")
-        self.assertTrue(FingerprintSlot.objects.filter(slot_number=3).exists())
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=3).exists())
         self.alice.refresh_from_db()
-        self.assertEqual(self.alice.hardware_slot, 3)
+        self.assertIsNone(self.alice.hardware_slot)
 
     def test_reserved_slot_cannot_be_deleted(self):
         command = DeviceCommand.objects.create(
@@ -477,20 +490,20 @@ class DeviceSlotEnforcementTests(APITestCase):
             DeviceCommand.objects.filter(command=DeviceCommand.Command.DELETE_SLOT).exists()
         )
 
-    def test_expired_delete_command_does_not_remove_occupied_slot(self):
+    def test_expired_delete_command_does_not_restore_deleted_slot(self):
         self.client.force_authenticate(self.admin)
         response = self.client.post("/api/fingerprint-slots/3/delete/", {"device_id": "ESP32-SLOT1"}, format="json")
         command = DeviceCommand.objects.get(pk=response.data["command"]["id"])
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=3).exists())
         command.expires_at = timezone.now() - timedelta(seconds=1)
         command.save(update_fields=["expires_at"])
         poll = self._post_device("/api/device/commands/", {"device_id": "ESP32-SLOT1"})
         self.assertEqual(poll.data["commands"], [])
         command.refresh_from_db()
         self.assertEqual(command.status, DeviceCommand.Status.EXPIRED)
-        occupied = FingerprintSlot.objects.get(slot_number=3)
-        self.assertEqual(occupied.status, FingerprintSlot.Status.OCCUPIED)
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=3).exists())
         self.alice.refresh_from_db()
-        self.assertEqual(self.alice.hardware_slot, 3)
+        self.assertIsNone(self.alice.hardware_slot)
 
     def test_repeated_delete_while_active_returns_same_command(self):
         self.client.force_authenticate(self.admin)
@@ -498,12 +511,34 @@ class DeviceSlotEnforcementTests(APITestCase):
         second = self.client.post("/api/fingerprint-slots/3/delete/", {"device_id": "ESP32-SLOT1"}, format="json")
         self.assertEqual(first.status_code, status.HTTP_201_CREATED)
         self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertTrue(second.data["slot_deleted"])
         self.assertEqual(
             second.data["command"]["id"], first.data["command"]["id"]
         )
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=3).exists())
         self.assertEqual(
             DeviceCommand.objects.filter(
                 command=DeviceCommand.Command.DELETE_SLOT
             ).count(),
             1,
         )
+
+    def test_legacy_historical_slot_deletes_with_numeric_device_pk(self):
+        Device.objects.create(device_id="ESP32-SLOT2", location_name="Back Door")
+        FingerprintSlot.objects.create(
+            slot_number=33,
+            status=FingerprintSlot.Status.OCCUPIED,
+            member=None,
+            device=None,
+            source=FingerprintSlot.Source.HISTORICAL_IMPORT,
+        )
+        self.client.force_authenticate(self.admin)
+        response = self.client.post(
+            "/api/fingerprint-slots/33/delete/",
+            {"device_id": str(self.device.pk)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["device_id"], "ESP32-SLOT1")
+        self.assertTrue(response.data["slot_deleted"])
+        self.assertFalse(FingerprintSlot.objects.filter(slot_number=33).exists())

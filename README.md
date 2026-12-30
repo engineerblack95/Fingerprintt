@@ -486,12 +486,13 @@ permanently taken, and the firmware deletes the newly stored template from the
 AS608 sensor when the server rejects or does not confirm the result.
 
 Administrators can also **delete any taken slot** (assigned, unassigned or
-legacy) from the dashboard “Fingerprint slots taken” card. This queues a
-short-lived `DELETE_SLOT` command with the target slot; the terminal erases the
-AS608 model with `deleteModel(slot)` and reports the outcome. Only after the
-device confirms success does the backend clear the slot registry,
-`Member.hardware_slot`, encrypted template copies and audit a `SLOT_DELETE`
-action. Failed or expired delete commands leave the slot intact.
+legacy) from the dashboard “Fingerprint slots taken” card. The slot is removed
+immediately from the dashboard, slot registry, `Member.hardware_slot` and
+encrypted template copies, audited as `SLOT_DELETE`, while a short-lived
+`DELETE_SLOT` command queues the terminal to erase the AS608 model with
+`deleteModel(slot)`. Failed or expired sensor cleanup marks the command
+failed/expired without restoring the already-deleted slot; any stale sensor
+template can no longer grant access.
 
 ---
 
@@ -531,11 +532,11 @@ python manage.py migrate
 - `GET /api/fingerprint-slots/` returns the full 1–127 slot map. Admin remote
   enrollment can send `slot_number` (or `hardware_slot`) to reserve a specific
   free slot; the device receives `target_slot` in its command poll.
-- `POST /api/fingerprint-slots/<slot>/delete/` queues remote erasure of any
-  taken slot (admin/staff only) and `GET /api/fingerprint-slots/delete-commands/<id>/`
-  reports live queue/in-progress/completed/failed/expired status. Deletion is
-  applied to the sensor first; the database, member profile and encrypted
-  template copies are cleared only after confirmed device success. Historical
+- `POST /api/fingerprint-slots/<slot>/delete/` deletes any taken slot
+  immediately from the dashboard, database, member profile and encrypted
+  template copies, queues physical AS608 erasure (admin/staff only) and
+  `GET /api/fingerprint-slots/delete-commands/<id>/` reports live sensor
+  cleanup status (pending/in-progress/completed/failed/expired). Historical
   `EntryLog` rows are preserved.
 
 ### 2. Immutable audit trail (`audit.AuditLog`)
@@ -583,9 +584,10 @@ python manage.py migrate
   full list of taken slots. It refreshes automatically after live events.
 - Administrators see a **Delete** action on every taken slot (assigned,
   unassigned/orphaned or legacy). A confirmation dialog warns that the physical
-  AS608 template and database records will be erased, queues `DELETE_SLOT`, and
-  shows live queue/poll status until the device confirms success or the command
-  fails/expires.
+  AS608 template and database records will be erased, deletes the slot from the
+  system immediately, queues sensor cleanup (`DELETE_SLOT`), refreshes the
+  dashboard right away and shows live cleanup status until the device confirms
+  completion or the cleanup fails/expires.
 - Dashboard charts are interactive and use the system palette: the 7-day
   traffic chart has series toggles, stacked/separate modes, totals, busiest-day
   and unknown-alert insights; Today’s mix includes granted/denied summaries and
